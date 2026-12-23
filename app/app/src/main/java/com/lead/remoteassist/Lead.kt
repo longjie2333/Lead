@@ -1,0 +1,121 @@
+package com.lead.remoteassist
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import mobile.Events
+import mobile.Mobile
+import org.json.JSONObject
+import java.security.KeyStore
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+internal data class SettingsData(val raw: String, val invite: String = token()) {
+    private val json = JSONObject(raw)
+    val link = json.getString("origin") + "/#/r/" + invite
+    val stun = json.optJSONArray("stun")
+    companion object {
+        private const val ALIAS = "lead-invite-v1"
+        private fun token() = Base64.encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) },
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        private fun key(): SecretKey {
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            return store.getKey(ALIAS, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+                init(KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+                generateKey()
+            }
+        }
+        fun load(ctx: Context): SettingsData? {
+            val value = ctx.getSharedPreferences("lead",0).getString("settings",null) ?: return null
+            val bytes = Base64.decode(value, Base64.NO_WRAP)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE,key(),GCMParameterSpec(128, bytes,0,12))
+            val obj = JSONObject(String(cipher.doFinal(bytes,12,bytes.size-12), Charsets.UTF_8))
+            return SettingsData(obj.getString("raw"),obj.getString("invite"))
+        }
+    }
+    fun save(ctx: Context) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE,key())
+        val bytes = JSONObject().put("raw",raw).put("invite",invite).toString().toByteArray()
+        val value = Base64.encodeToString(cipher.iv + cipher.doFinal(bytes),Base64.NO_WRAP)
+        check(ctx.getSharedPreferences("lead",0).edit().putString("settings",value).commit())
+    }
+}
+
+internal enum class Stage(val label: String) {
+    IDLE("尚未开启"), CONNECTING("正在连接"), WAITING("等待协助"), REQUEST("收到协助请求"),
+    CONSENT("正在授权"), SHARING("正在共享"), RETRY("连接失败，正在重试")
+}
+
+// Kotlin owns UI state on the main thread. Native events are tied to one run and one request.
+internal object Lead {
+    val main = Handler(Looper.getMainLooper())
+    var config by mutableStateOf<SettingsData?>(null)
+    var stage by mutableStateOf(Stage.IDLE)
+    var allowed by mutableStateOf(false)
+    var asking by mutableStateOf(false)
+    var transport by mutableStateOf("")
+    var status by mutableStateOf("")
+    var inApp = false
+    var quality by mutableStateOf("balanced")
+    var forceRelay by mutableStateOf(false)
+    var importing by mutableStateOf(false)
+    var generation = 0
+    @Volatile var id = ""
+    @Volatile var core: mobile.Service? = null
+    var share: ScreenShareService? = null
+    fun start() {
+        val settings = config ?: return
+        if (stage != Stage.IDLE || share != null) return
+        val run = ++generation
+        stage = Stage.CONNECTING
+        runCatching {
+            core = Mobile.newService(settings.raw,settings.invite, Events { kind, sid, body ->
+                main.post { if (run == generation) event(kind,sid,body) }
+            })
+            core!!.start()
+        }.onFailure { stop(); status = "无法启动隧道" }
+    }
+    private fun event(kind: String, sid: String, body: String) {
+        when(kind) {
+            "ready" -> stage = Stage.WAITING
+            "retry" -> stage = Stage.RETRY
+            "offline" -> stop()
+            "request" -> { id = sid; stage = Stage.REQUEST }
+            "closed" -> if (sid == id) {
+                if (stage == Stage.SHARING || stage == Stage.CONSENT) stop()
+                else { id = ""; stage = Stage.WAITING }
+            }
+            "signal" -> if (sid == id) runCatching { share?.signal(JSONObject(body)) }
+            "media" -> if (sid == id) share?.relay()
+        }
+    }
+    fun control(enable: Boolean) {
+        allowed = enable && stage == Stage.SHARING && RemoteControlAccessibilityService.isRunning()
+        asking = false
+        core?.sendSignal(id,JSONObject().put("type","control-permission-status").put("enabled",allowed).toString())
+    }
+    fun stop() {
+        generation++
+        allowed = false
+        asking = false
+        id = ""
+        stage = Stage.IDLE
+        transport = ""
+        val previous = core
+        core = null
+        share?.stopSelf()
+        previous?.stop()
+    }
+}

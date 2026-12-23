@@ -365,3 +365,5 @@ augment.jsonc
 .zed/ai/
 .zed/agent/
 .zed/mcp.json
+
+.idea/

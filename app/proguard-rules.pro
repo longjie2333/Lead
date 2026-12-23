@@ -1,2 +1,5 @@
 -keep class org.webrtc.** { *; }
 -keep class org.jni_zero.JniInit { *; }
+-keep class go.** { *; }
+-keep class mobile.** { *; }
+-keep interface mobile.** { *; }

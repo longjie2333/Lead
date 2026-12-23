@@ -1,25 +1,18 @@
-﻿package com.lead.remoteassist
+package com.lead.remoteassist
 
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.IBinder
-import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.CandidatePairChangeEvent
@@ -43,21 +36,22 @@ import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 class ScreenShareService : Service() {
-    private val client = OkHttpClient.Builder()
-        .pingInterval(15, TimeUnit.SECONDS)
-        .build()
+    private var sid = ""
+    private var relaySink: RelaySink? = null
+    private var jpeg = false
+    private var answered = false
+    private val pendingIce = mutableListOf<IceCandidate>()
+    private var bridge: mobile.Service? = null
     private val peers = mutableMapOf<String, PeerConnection>()
     private val senders = mutableMapOf<String, RtpSender>()
     private val controlChannels = mutableMapOf<String, DataChannel>()
     private val iceServers = mutableListOf<PeerConnection.IceServer>()
     private var qualityProfile = QualityProfile.BALANCED
 
-    private var webSocket: WebSocket? = null
     private var eglBase: EglBase? = null
     private var peerConnectionFactory: PeerConnectionFactory? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
@@ -66,7 +60,6 @@ class ScreenShareService : Service() {
     private var screenCapturer: ScreenCapturerAndroid? = null
     private var captureWidth = 720
     private var captureHeight = 1280
-    private var auth: ServerAuth? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -77,13 +70,21 @@ class ScreenShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_SHARE) {
+            Lead.stop()
             stopSelf()
             return START_NOT_STICKY
         }
 
+        sid = intent?.getStringExtra("session") ?: ""
+        bridge = Lead.core
+        if (sid.isBlank() || sid != Lead.id || Lead.stage != Stage.CONSENT || bridge?.approve(sid) != true) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        Lead.share = this
+        Lead.stage = Stage.SHARING
         startForegroundCompat()
-        if (intent == null) return START_STICKY
-
+        if (intent == null) return START_NOT_STICKY
         val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
         } else {
@@ -91,19 +92,19 @@ class ScreenShareService : Service() {
             intent.getParcelableExtra(EXTRA_RESULT_DATA)
         }
         if (resultData == null) {
-            ScreenShareState.isSharing = false
-            sendBroadcast(Intent(ACTION_SHARE_STOPPED).setPackage(packageName))
             stopSelf()
             return START_NOT_STICKY
         }
-
-        ScreenShareState.isSharing = true
-        startWebRtc(resultData)
-        return START_STICKY
+        runCatching { startWebRtc(resultData) }.onFailure { Lead.status = "无法开始共享"; Lead.stop() }
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        ScreenShareState.isSharing = false
+        if (Lead.share === this) {
+            Lead.share = null
+            Lead.stop()
+        }
+        relaySink?.let { videoTrack?.removeSink(it); it.close() }
         peers.values.forEach { it.close() }
         peers.clear()
         senders.clear()
@@ -111,18 +112,16 @@ class ScreenShareService : Service() {
         controlChannels.clear()
         runCatching { screenCapturer?.stopCapture() }
         screenCapturer?.dispose()
-        videoSource?.dispose()
         videoTrack?.dispose()
+        videoSource?.dispose()
         surfaceTextureHelper?.dispose()
         peerConnectionFactory?.dispose()
         eglBase?.release()
-        webSocket?.close(1000, "service destroyed")
-        client.dispatcher.executorService.shutdown()
-        sendBroadcast(Intent(ACTION_SHARE_STOPPED).setPackage(packageName))
         super.onDestroy()
     }
 
     private fun startWebRtc(resultData: Intent) {
+        qualityProfile = QualityProfile.fromMode(Lead.quality)
         val metrics = currentDisplayMetrics()
         val (width, height) = targetSize(metrics.widthPixels, metrics.heightPixels, qualityProfile.maxLongEdge)
         captureWidth = width
@@ -156,104 +155,68 @@ class ScreenShareService : Service() {
         screenCapturer!!.startCapture(captureWidth, captureHeight, qualityProfile.frameRate)
         videoTrack = peerConnectionFactory!!.createVideoTrack(VIDEO_TRACK_ID, videoSource)
 
-        connectSignaling()
+        val stun = Lead.config?.stun
+        if (stun != null && stun.length() > 0) updateIceServers(JSONArray().put(JSONObject().put("urls",stun)))
+        info()
+        if (!Lead.forceRelay) createPeerForViewer(sid)
     }
 
-    private fun connectSignaling() {
-        val saved = AuthStore.load(this)
-        if (saved == null) {
-            Log.e(TAG, "Not logged in; cannot connect signaling")
-            stopSelf()
-            return
-        }
-        val session = ServerAuth(token = saved.token, deviceId = saved.deviceId)
-        auth = session
-        openSignaling(saved.serverUrl, session)
+    private fun info() {
+        sendJson(JSONObject().put("type","stream-info").put("width",captureWidth).put("height",captureHeight)
+            .put("forceRelay",Lead.forceRelay).put("qualityMode",qualityProfile.mode).put("controlEnabled",Lead.allowed))
     }
 
-    private fun openSignaling(serverUrl: String, session: ServerAuth) {
-        val wsUrl = AuthClient.authenticatedWebSocketUrl(serverUrl, session)
-        webSocket = client.newWebSocket(
-            Request.Builder().url(wsUrl).build(),
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    Log.i(TAG, "Signaling connected to $wsUrl")
-                    sendJson(
-                        JSONObject()
-                            .put("type", "hello")
-                            .put("role", "android")
-                            .put("deviceId", session.deviceId)
-                            .put("width", captureWidth)
-                            .put("height", captureHeight)
-                            .put("controlEnabled", isRemoteControlEnabled()),
-                    )
-                }
-
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    handleSignal(JSONObject(text))
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    Log.e(TAG, "Signaling failed: ${t.message}", t)
-                }
-            },
-        )
-    }
-
-    private fun handleSignal(data: JSONObject) {
+    internal fun signal(data: JSONObject) {
+        if (sid != Lead.id) return
+        data.put("viewerId",sid)
         when (data.optString("type")) {
-            "config" -> updateIceServers(data.optJSONArray("iceServers"))
-            "viewer-joined" -> createPeerForViewer(data.getString("viewerId"))
-            "answer" -> peers[data.getString("viewerId")]?.setRemoteDescription(
-                loggingSdpObserver("Set answer ${data.getString("viewerId")}"),
-                SessionDescription(SessionDescription.Type.ANSWER, data.getString("sdp")),
-            )
-            "candidate" -> peers[data.getString("viewerId")]?.addIceCandidate(
-                IceCandidate(
-                    data.getString("sdpMid"),
-                    data.getInt("sdpMLineIndex"),
-                    data.getString("candidate"),
-                ),
-            )
-            "renegotiate" -> {
-                val viewerId = data.getString("viewerId")
-                removePeer(viewerId)
-                createPeerForViewer(viewerId)
+            "answer" -> peers[sid]?.setRemoteDescription(object : SdpObserver by loggingSdpObserver("answer") {
+                override fun onSetSuccess() {
+                    Lead.main.post {
+                        answered = true
+                        pendingIce.forEach { peers[sid]?.addIceCandidate(it) }
+                        pendingIce.clear()
+                    }
+                }
+            }, SessionDescription(SessionDescription.Type.ANSWER,data.getString("sdp")))
+            "candidate" -> {
+                val ice = IceCandidate(data.getString("sdpMid"),data.getInt("sdpMLineIndex"),data.getString("candidate"))
+                if (answered) peers[sid]?.addIceCandidate(ice) else if (pendingIce.size < 128) pendingIce.add(ice)
             }
             "quality-mode" -> applyQualityProfile(QualityProfile.fromMode(data.optString("mode")))
-            "control" -> handleRemoteControl(data, fromDataChannel = false)
-            "control-permission-request" -> handleControlPermissionRequest(data.optString("viewerId"))
-            "viewer-left" -> removePeer(data.getString("viewerId"))
+            "control" -> handleRemoteControl(data,false)
+            "control-permission-request" -> if (Lead.allowed) Lead.control(true) else Lead.asking = true
+            "keyframe" -> { relaySink?.requestKey(); surfaceTextureHelper?.forceFrame() }
+            "jpeg" -> { jpeg = true; relaySink?.useJpeg(); surfaceTextureHelper?.forceFrame() }
         }
     }
 
-    private fun handleControlPermissionRequest(viewerId: String) {
-        val enabled = isRemoteControlEnabled()
-        if (!enabled) {
-            runCatching {
-                startActivity(
-                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-            }.onFailure {
-                Log.e(TAG, "Open accessibility settings failed: ${it.message}", it)
-            }
-        }
-        sendControlPermissionStatus(
-            viewerId = viewerId,
-            enabled = enabled,
-            message = if (enabled) "控制权限已开启" else "已在安卓端打开无障碍设置，请启用 Lead Remote Assist",
-        )
+    internal fun relay() {
+        if (relaySink != null) { relaySink?.requestKey(); surfaceTextureHelper?.forceFrame(); return }
+        removePeer(sid)
+        val sink = RelaySink(eglBase!!.eglBaseContext, bridge!!,sid)
+        relaySink = sink
+        sink.profile(qualityProfile.frameRate,qualityProfile.maxBitrateBps)
+        if (jpeg) sink.useJpeg()
+        videoTrack?.addSink(sink)
+        surfaceTextureHelper?.forceFrame()
+        Lead.transport = "WSS 中继"
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (screenCapturer != null) applyQualityProfile(qualityProfile)
     }
 
     private fun handleRemoteControl(data: JSONObject, fromDataChannel: Boolean) {
+        if (Lead.inApp || !Lead.allowed || sid != Lead.id || Lead.share !== this || !RemoteControlAccessibilityService.isRunning()) return
         val viewerId = data.optString("viewerId")
         val action = data.optString("action")
         if (action == "pointer") return
         if (action == "multiSwipe") {
             val pointers = data.optJSONArray("pointers") ?: JSONArray()
             val strokes = mutableListOf<RemoteControlAccessibilityService.PointerStroke>()
-            for (index in 0 until pointers.length()) {
+            for (index in 0 until minOf(5,pointers.length())) {
                 val pointer = pointers.optJSONObject(index) ?: continue
                 strokes += RemoteControlAccessibilityService.PointerStroke(
                     startX = pointer.optDouble("startX"),
@@ -262,6 +225,7 @@ class ScreenShareService : Service() {
                     endY = pointer.optDouble("endY"),
                 )
             }
+            if (strokes.any { !it.startX.isFinite() || !it.startY.isFinite() || !it.endX.isFinite() || !it.endY.isFinite() }) return
             RemoteControlAccessibilityService.performMultiSwipe(strokes, data.optLong("durationMs", 180L)) { ok ->
                 sendControlAck(viewerId, action, ok, fromDataChannel)
             }
@@ -270,7 +234,11 @@ class ScreenShareService : Service() {
 
         val payload = mutableMapOf<String, Double>()
         for (key in listOf("x", "y", "startX", "startY", "endX", "endY")) {
-            if (data.has(key)) payload[key] = data.optDouble(key)
+            if (data.has(key)) {
+                val value = data.optDouble(key)
+                if (!value.isFinite()) return
+                payload[key] = value
+            }
         }
         val durationMs = data.optLong("durationMs", 120L)
 
@@ -282,7 +250,6 @@ class ScreenShareService : Service() {
     private fun sendControlAck(viewerId: String, action: String, ok: Boolean, preferDataChannel: Boolean) {
         val ack = JSONObject()
             .put("type", "control-ack")
-            .put("viewerId", viewerId)
             .put("action", action)
             .put("ok", ok)
             .put("message", if (ok) "ok" else "需要在安卓端启用远程控制服务")
@@ -299,11 +266,10 @@ class ScreenShareService : Service() {
         }
         val peerConnection = peerConnectionFactory?.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onIceCandidate(candidate: IceCandidate) {
-                Log.i(TAG, "Peer $viewerId local ICE ${candidateType(candidate.sdp)}")
+                Log.i(TAG, "Peer local ICE ${candidateType(candidate.sdp)}")
                 sendJson(
                     JSONObject()
                         .put("type", "candidate")
-                        .put("viewerId", viewerId)
                         .put("candidate", candidate.sdp)
                         .put("sdpMid", candidate.sdpMid)
                         .put("sdpMLineIndex", candidate.sdpMLineIndex),
@@ -311,14 +277,13 @@ class ScreenShareService : Service() {
             }
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
-                Log.i(TAG, "Peer $viewerId state=$newState")
+                if (newState == PeerConnection.PeerConnectionState.CONNECTED) Lead.main.post { if (sid == Lead.id && relaySink == null) Lead.transport = "WebRTC 直连" }
             }
 
             override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) {
                 sendJson(
                     JSONObject()
                         .put("type", "route")
-                        .put("viewerId", viewerId)
                         .put("localType", candidateType(event.local.sdp))
                         .put("remoteType", candidateType(event.remote.sdp)),
                 )
@@ -328,7 +293,7 @@ class ScreenShareService : Service() {
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) = Unit
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
-                Log.i(TAG, "Peer $viewerId ICE gathering=$state")
+                Log.i(TAG, "Peer ICE gathering=$state")
             }
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) = Unit
             override fun onAddStream(stream: MediaStream) = Unit
@@ -353,13 +318,12 @@ class ScreenShareService : Service() {
                             sendJson(
                                 JSONObject()
                                     .put("type", "offer")
-                                    .put("viewerId", viewerId)
                                     .put("sdp", description.description),
                             )
                         }
 
                         override fun onSetFailure(error: String) {
-                            Log.e(TAG, "Offer set failed for $viewerId: $error")
+                            Log.e(TAG, "Offer set failed for viewer: $error")
                         }
 
                         override fun onCreateSuccess(description: SessionDescription) = Unit
@@ -382,30 +346,29 @@ class ScreenShareService : Service() {
 
     private fun removePeer(viewerId: String) {
         senders.remove(viewerId)
-        controlChannels.remove(viewerId)?.close()
-        peers.remove(viewerId)?.close()
+        controlChannels.remove(viewerId)?.run { unregisterObserver(); close(); dispose() }
+        peers.remove(viewerId)?.dispose()
     }
 
     private fun createControlChannel(viewerId: String, peerConnection: PeerConnection) {
         val channel = peerConnection.createDataChannel("control", DataChannel.Init().apply {
-            ordered = false
-            maxRetransmits = 0
+            ordered = true
         }) ?: return
         controlChannels[viewerId] = channel
         channel.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) = Unit
             override fun onStateChange() {
-                Log.i(TAG, "Control DataChannel $viewerId state=${channel.state()}")
+                Log.i(TAG, "Control DataChannel state=${channel.state()}")
             }
             override fun onMessage(buffer: DataChannel.Buffer) {
-                if (buffer.binary) return
+                if (buffer.binary || buffer.data.remaining() > 8192) return
                 val bytes = ByteArray(buffer.data.remaining())
                 buffer.data.get(bytes)
                 runCatching {
                     val data = JSONObject(String(bytes, StandardCharsets.UTF_8)).put("viewerId", viewerId)
-                    if (data.optString("type") == "control") handleRemoteControl(data, fromDataChannel = true)
+                    if (data.optString("type") == "control") Lead.main.post { if (relaySink == null) runCatching { handleRemoteControl(data, true) } }
                 }.onFailure {
-                    Log.e(TAG, "Invalid control DataChannel message: ${it.message}", it)
+                    Log.w(TAG, "Invalid control message")
                 }
             }
         })
@@ -419,7 +382,6 @@ class ScreenShareService : Service() {
     }
 
     private fun applyQualityProfile(profile: QualityProfile) {
-        if (qualityProfile == profile) return
         qualityProfile = profile
         val metrics = currentDisplayMetrics()
         val (width, height) = targetSize(metrics.widthPixels, metrics.heightPixels, profile.maxLongEdge)
@@ -431,34 +393,8 @@ class ScreenShareService : Service() {
             Log.e(TAG, "Change capture format failed: ${it.message}", it)
         }
         senders.values.forEach { applySenderProfile(it, profile) }
-        sendJson(
-            JSONObject()
-                .put("type", "stream-info")
-                .put("width", captureWidth)
-                .put("height", captureHeight)
-                .put("qualityMode", profile.mode)
-                .put("controlEnabled", isRemoteControlEnabled()),
-        )
-        Log.i(TAG, "Quality mode=${profile.mode} ${captureWidth}x$captureHeight ${profile.frameRate}fps ${profile.maxBitrateBps}bps")
-    }
-
-    private fun sendControlPermissionStatus(viewerId: String, enabled: Boolean, message: String) {
-        sendJson(
-            JSONObject()
-                .put("type", "control-permission-status")
-                .put("viewerId", viewerId)
-                .put("enabled", enabled)
-                .put("message", message),
-        )
-    }
-
-    private fun isRemoteControlEnabled(): Boolean {
-        val expected = ComponentName(this, RemoteControlAccessibilityService::class.java).flattenToString()
-        val enabledServices = Settings.Secure.getString(
-            contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-        ) ?: return false
-        return enabledServices.split(':').any { it.equals(expected, ignoreCase = true) }
+        relaySink?.profile(profile.frameRate,profile.maxBitrateBps)
+        info()
     }
 
     private fun applySenderProfile(sender: RtpSender, profile: QualityProfile) {
@@ -499,11 +435,11 @@ class ScreenShareService : Service() {
     }
 
     private fun defaultIceServers(): List<PeerConnection.IceServer> = listOf(
-        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+        PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
     )
 
     private fun sendJson(data: JSONObject) {
-        webSocket?.send(data.toString())
+        if (sid == Lead.id) bridge?.sendSignal(sid,data.toString())
     }
 
     private fun candidateType(candidate: String): String {
@@ -560,8 +496,9 @@ class ScreenShareService : Service() {
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("远程协助")
             .setContentText("正在共享屏幕")
+            .setContentIntent(PendingIntent.getActivity(this,0,Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_IMMUTABLE))
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止共享", stopIntent)
+            .addAction(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this,android.R.drawable.ic_menu_close_clear_cancel),"停止共享",stopIntent).build())
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -622,9 +559,7 @@ class ScreenShareService : Service() {
 
     companion object {
         private const val TAG = "ScreenShareService"
-        const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
-        const val ACTION_SHARE_STOPPED = "com.lead.remoteassist.SHARE_STOPPED"
         private const val ACTION_STOP_SHARE = "com.lead.remoteassist.STOP_SHARE"
         private const val CHANNEL_ID = "screen_share"
         private const val NOTIFICATION_ID = 1001
@@ -632,4 +567,3 @@ class ScreenShareService : Service() {
         private const val VIDEO_TRACK_ID = "screen-video"
     }
 }
-

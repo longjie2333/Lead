@@ -1,0 +1,194 @@
+package com.lead.remoteassist
+
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.Surface
+import org.webrtc.EglBase
+import org.webrtc.GlRectDrawer
+import org.webrtc.VideoFrame
+import org.webrtc.VideoFrameDrawer
+import org.webrtc.VideoSink
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Attach only during fallback. At most one retained texture crosses onto this thread. */
+internal class RelaySink(private val shared: EglBase.Context, private val bridge: mobile.Service,
+                         private val session: String) : VideoSink {
+    private val thread = HandlerThread("LeadEncoder").apply { start() }
+    private val worker = Handler(thread.looper)
+    private val busy = AtomicBoolean()
+    private val info = MediaCodec.BufferInfo()
+    private var codec: MediaCodec? = null
+    private var surface: Surface? = null
+    private var egl: EglBase? = null
+    private var drawer: VideoFrameDrawer? = null
+    private var gl: GlRectDrawer? = null
+    private var width = 0
+    private var height = 0
+    private var headers = byteArrayOf()
+    private var sequence = 0
+    private var syncing = true
+    private var target = 2_000_000
+    private var rate = target
+    private var successes = 0
+    @Volatile private var jpeg = false
+    @Volatile private var closed = false
+    @Volatile private var fps = 24
+    @Volatile private var limit = 24
+    @Volatile private var lastNs = 0L
+
+    fun profile(frames: Int, bitrate: Int) = worker.post {
+        limit = frames
+        fps = if (jpeg) 8 else frames
+        target = bitrate
+        rate = bitrate
+        releaseCodec()
+    }
+    fun requestKey() = worker.post { lastNs = 0L; sync() }
+    fun useJpeg() = worker.post { fallback() }
+    private fun fallback() {
+        jpeg = true
+        lastNs = 0L
+        fps = 8
+        releaseCodec()
+        Lead.main.post { if (Lead.id == session) Lead.transport = "JPEG 中继" }
+    }
+    private fun sync() {
+        syncing = true
+        runCatching { codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0) }) }
+    }
+    override fun onFrame(frame: VideoFrame) {
+        val now = System.nanoTime()
+        if (closed || (lastNs != 0L && now - lastNs < 1_000_000_000L / fps) || !busy.compareAndSet(false,true)) return
+        lastNs = now
+        frame.retain()
+        if (!worker.post {
+            try {
+                if (!closed && session == Lead.id) {
+                    if (jpeg) sendJpeg(frame) else encode(frame)
+                }
+            } catch (_: Exception) {
+                if (!jpeg) fallback() else Lead.main.post { if (session == Lead.id) { Lead.status = "视频编码失败"; Lead.stop() } }
+            } finally { frame.release(); busy.set(false) }
+        }) { frame.release(); busy.set(false) }
+    }
+    private fun create(w: Int,h: Int) {
+        releaseCodec()
+        width = w
+        height = h
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,w,h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE,rate)
+            setInteger(MediaFormat.KEY_FRAME_RATE,limit)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1)
+            setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+            if (android.os.Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES,0)
+        }
+        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec = encoder
+        encoder.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE)
+        surface = encoder.createInputSurface()
+        val context = EglBase.create(shared,EglBase.CONFIG_RECORDABLE)
+        egl = context
+        context.createSurface(surface!!)
+        context.makeCurrent()
+        gl = GlRectDrawer()
+        drawer = VideoFrameDrawer()
+        encoder.start()
+        sync()
+    }
+    private fun encode(frame: VideoFrame) {
+        if (codec == null || width != frame.rotatedWidth || height != frame.rotatedHeight) create(frame.rotatedWidth,frame.rotatedHeight)
+        drain()
+        drawer!!.drawFrame(frame,gl!!,null,0,0,width,height)
+        egl!!.swapBuffers(frame.timestampNs)
+        worker.removeCallbacks(poll)
+        worker.postDelayed(poll,6)
+    }
+    private val poll = object : Runnable {
+        override fun run() {
+            if (closed || codec == null) return
+            try { drain(); worker.postDelayed(this,15) } catch (_: Exception) { fallback() }
+        }
+    }
+    private fun drain() {
+        val encoder = codec ?: return
+        while (true) {
+            val index = encoder.dequeueOutputBuffer(info,0)
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val format = encoder.outputFormat
+                headers = listOf("csd-0","csd-1").mapNotNull { format.getByteBuffer(it)?.duplicate() }
+                    .fold(byteArrayOf()) { a,b -> a + ByteArray(b.remaining()).also { b.get(it) } }
+                continue
+            }
+            if (index < 0) return
+            try {
+                if (info.size == 0) continue
+                val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                val data = ByteArray(info.size)
+                encoder.getOutputBuffer(index)!!.get(data)
+                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { headers = data; continue }
+                if (syncing && !key) continue
+                if (send(1,key,info.presentationTimeUs,width,height,if (key) headers + data else data)) syncing = false else sync()
+            } finally { encoder.releaseOutputBuffer(index,false) }
+        }
+    }
+    private fun sendJpeg(frame: VideoFrame) {
+        val src = frame.buffer
+        val ratio = minOf(1.0,960.0 / maxOf(src.width,src.height))
+        val w = (src.width * ratio).toInt() and -2
+        val h = (src.height * ratio).toInt() and -2
+        val scaled = src.cropAndScale(0,0,src.width,src.height,w,h)
+        val yuv = try { scaled.toI420() } finally { scaled.release() } ?: return
+        val pixels = ByteArray(w*h*3/2)
+        try {
+            val y = yuv.dataY
+            for (row in 0 until h) { y.position(row*yuv.strideY); y.get(pixels,row*w,w) }
+            val u = yuv.dataU
+            val v = yuv.dataV
+            var offset = w*h
+            for (row in 0 until h/2) for (col in 0 until w/2) {
+                pixels[offset++] = v.get(row*yuv.strideV + col)
+                pixels[offset++] = u.get(row*yuv.strideU + col)
+            }
+        } finally { yuv.release() }
+        val out = ByteArrayOutputStream()
+        if (YuvImage(pixels,ImageFormat.NV21,w,h,null).compressToJpeg(Rect(0,0,w,h),65,out)) {
+            send(2,true,frame.timestampNs/1000,w,h,out.toByteArray())
+        }
+    }
+    private fun send(kind: Int,key: Boolean,pts: Long,w: Int,h: Int,data: ByteArray): Boolean {
+        val packet = ByteBuffer.allocate(18+data.size).put(kind.toByte()).put(if (key) 1.toByte() else 0.toByte())
+            .putInt(sequence++).putLong(pts).putShort(w.toShort()).putShort(h.toShort()).put(data)
+        val sent = bridge.pushVideoFrame(session,packet.array())
+        if (!sent || ++successes >= fps*3) {
+            successes = 0
+            fps = if (sent) minOf(if (jpeg) 8 else limit,fps+1) else maxOf(3,fps*3/4)
+            rate = if (sent) minOf(target,rate+100_000) else maxOf(300_000,rate*3/4)
+            runCatching { codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,rate) }) }
+        }
+        return sent
+    }
+    private fun releaseCodec() {
+        worker.removeCallbacks(poll)
+        runCatching { drawer?.release() }; drawer = null
+        runCatching { gl?.release() }; gl = null
+        runCatching { egl?.release() }; egl = null
+        surface?.release(); surface = null
+        runCatching { codec?.stop() }
+        runCatching { codec?.release() }; codec = null
+        headers = byteArrayOf()
+    }
+    fun close() {
+        closed = true
+        worker.post { releaseCodec(); thread.quitSafely() }
+    }
+}

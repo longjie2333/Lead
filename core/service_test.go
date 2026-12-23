@@ -1,0 +1,192 @@
+package mobile
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"github.com/gorilla/websocket"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+type event struct{ kind, id string }
+type events chan event
+
+func (es events) Event(k, id, _ string) { es <- event{k, id} }
+func (es events) wait(t *testing.T, k string) string {
+	t.Helper()
+	select {
+	case e := <-es:
+		if e.kind != k {
+			t.Fatalf("got %s, want %s", e.kind, k)
+		}
+		return e.id
+	case <-time.After(6 * time.Second):
+		t.Fatal("timeout: " + k)
+	}
+	return ""
+}
+func fixture(t *testing.T) (*Service, events) {
+	t.Helper()
+	b, e := os.ReadFile("../deploy/lead.example.json")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ch := make(events, 10)
+	s, e := NewService(strings.ReplaceAll(string(b), "REPLACE_WITH_PRIVATE_PASSWORD", "loopback-integration-pass"), secret(), ch)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(s.Stop)
+	return s, ch
+}
+func TestRejectEmptyRoute(t *testing.T) {
+	if ValidateConfig("{}") == nil {
+		t.Fatal("empty configuration accepted")
+	}
+}
+func TestOrigin(t *testing.T) {
+	s, _ := fixture(t)
+	srv := httptest.NewServer(s.mainHandler())
+	defer srv.Close()
+	_, r, e := websocket.DefaultDialer.Dial("ws"+srv.URL[4:]+"/ws", http.Header{"Host": {"lead.example.com"}, "Origin": {"https://example.org"}})
+	if e == nil || r == nil || r.StatusCode != 403 {
+		t.Fatal("unexpected origin accepted")
+	}
+}
+func TestSession(t *testing.T) {
+	s, es := fixture(t)
+	server := httptest.NewServer(s.mainHandler())
+	defer server.Close()
+	connect := func(token string) *websocket.Conn {
+		c, _, e := websocket.DefaultDialer.Dial("ws"+server.URL[4:]+"/ws", http.Header{"Host": {"lead.example.com"}, "Origin": {s.cfg.Origin}})
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		c.WriteJSON(map[string]string{"token": token})
+		return c
+	}
+	expect(t, connect(secret()), "error")
+	a := connect(s.token)
+	expect(t, a, "waiting")
+	id := es.wait(t, "request")
+	expect(t, connect(s.token), "error")
+	a.WriteJSON(map[string]string{"type": "control"})
+	time.Sleep(50 * time.Millisecond)
+	if len(es) != 0 {
+		t.Fatal("premature control")
+	}
+	s.Reject(id)
+	es.wait(t, "closed")
+	b := connect(s.token)
+	expect(t, b, "waiting")
+	id2 := es.wait(t, "request")
+	if s.Approve(id) || !s.Approve(id2) {
+		t.Fatal("invalid approval")
+	}
+	expect(t, b, "config")
+	s.Stop()
+	if _, _, e := b.ReadMessage(); e == nil {
+		t.Fatal("session not revoked")
+	}
+}
+func expect(t *testing.T, c *websocket.Conn, kind string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if e := c.ReadJSON(&m); e != nil || m["type"] != kind {
+		t.Fatalf("want %s got %v %v", kind, m["type"], e)
+	}
+	return m
+}
+
+// Optional local integration test using deploy/gost.example.yaml on loopback ports.
+func TestGOST(t *testing.T) {
+	path := os.Getenv("LEAD_TEST_CERT")
+	if path == "" {
+		t.Skip("no test GOST")
+	}
+	pem, e := os.ReadFile(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(pem)
+	s, es := fixture(t)
+	s.cfg.roots = pool
+	s.cfg.Server = "127.0.0.1:19444"
+	q, e := bind(s.ctx, s.cfg, s.cfg.MediaID, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	q.Close()
+	s.Start()
+	es.wait(t, "ready")
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:19443")
+	}
+	tc := &tls.Config{RootCAs: pool}
+	client := http.Client{Transport: &http.Transport{DialContext: dial, TLSClientConfig: tc}, Timeout: 5 * time.Second}
+	resp, e := client.Get(s.cfg.Origin)
+	if e != nil {
+		t.Fatal(e)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatal(resp.Status)
+	}
+	ws := websocket.Dialer{TLSClientConfig: tc, NetDialContext: dial, HandshakeTimeout: 4 * time.Second}
+	open := func(url, token string) *websocket.Conn {
+		c, _, e := ws.Dial(url, http.Header{"Origin": {s.cfg.Origin}})
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetReadDeadline(time.Now().Add(8 * time.Second))
+		c.WriteJSON(map[string]string{"token": token})
+		return c
+	}
+	main := open(strings.Replace(s.cfg.Origin, "https", "wss", 1)+"/ws", s.token)
+	expect(t, main, "waiting")
+	id := es.wait(t, "request")
+	s.Approve(id)
+	expect(t, main, "config")
+	main.WriteJSON(map[string]string{"type": "relay"})
+	m := expect(t, main, "relay-ready")
+	v := open(m["url"].(string), m["ticket"].(string))
+	es.wait(t, "media")
+	if !s.PushVideoFrame(id, []byte("frame")) {
+		t.Fatal("frame rejected")
+	}
+	kind, b, e := v.ReadMessage()
+	if e != nil || kind != websocket.BinaryMessage || string(b) != "frame" {
+		t.Fatal("binary frame", e)
+	}
+	v.Close()
+	main.WriteJSON(map[string]string{"type": "relay"})
+	next := expect(t, main, "relay-ready")
+	if next["ticket"] == m["ticket"] {
+		t.Fatal("media ticket reused")
+	}
+	old := open(m["url"].(string), m["ticket"].(string))
+	if _, _, e := old.ReadMessage(); !websocket.IsCloseError(e, 4004) {
+		t.Fatal("old media ticket accepted")
+	}
+	resumed := open(next["url"].(string), next["ticket"].(string))
+	es.wait(t, "media")
+	main.WriteJSON(map[string]string{"type": "ping"})
+	expect(t, main, "pong")
+	s.Stop()
+	if s.PushVideoFrame(id, []byte("after-stop")) {
+		t.Fatal("stale frame accepted")
+	}
+	if _, _, e := resumed.ReadMessage(); e == nil || strings.Contains(e.Error(), "timeout") {
+		t.Fatal("video connection not revoked")
+	}
+}

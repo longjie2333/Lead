@@ -1,0 +1,48 @@
+# Merge into a GOST v3.3.3 config. Use a certificate covering all three names.
+services:
+  - name: lead-https
+    addr: ":443"
+    listener:
+      type: tls
+      tls:
+        certFile: fullchain.pem
+        keyFile: privkey.pem
+        options:
+          alpn: [http/1.1]
+    handler: {type: tcp}
+    forwarder:
+      nodes:
+        - {name: http-entry, addr: "127.0.0.1:18080"}
+  - name: lead-tls
+    addr: ":8443"
+    listener:
+      type: tls
+      tls: {certFile: fullchain.pem, keyFile: privkey.pem}
+    handler: {type: tcp}
+    forwarder:
+      nodes:
+        - {name: tls-to-tunnel, addr: "127.0.0.1:18443"}
+  - name: lead-quic
+    addr: ":8443"
+    listener:
+      type: quic
+      tls: {certFile: fullchain.pem, keyFile: privkey.pem}
+    handler: {type: tcp}
+    forwarder:
+      nodes:
+        - {name: quic-to-tunnel, addr: "127.0.0.1:18443"}
+  - name: lead-tunnel
+    addr: "127.0.0.1:18443"
+    listener: {type: tcp}
+    handler:
+      type: tunnel
+      auth: {username: lead, password: "REPLACE_WITH_PRIVATE_PASSWORD"}
+      metadata:
+        entrypoint: "127.0.0.1:18080"
+        ingress: lead-ingress
+        sniffing.websocket: false
+ingresses:
+  - name: lead-ingress
+    rules:
+      - {hostname: lead.example.com, endpoint: 3bf12147-7493-4398-90bb-6bbaf9fd93c5}
+      - {hostname: media.lead.example.com, endpoint: af225155-2610-44ca-bc91-3380ba40dd66}

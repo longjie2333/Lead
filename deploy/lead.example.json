@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "origin": "https://lead.example.com",
+  "mediaOrigin": "https://media.lead.example.com",
+  "server": "tunnel.example.com:8443",
+  "serverName": "tunnel.example.com",
+  "username": "lead",
+  "password": "REPLACE_WITH_PRIVATE_PASSWORD",
+  "tunnelID": "3bf12147-7493-4398-90bb-6bbaf9fd93c5",
+  "mediaID": "af225155-2610-44ca-bc91-3380ba40dd66",
+  "transport": "auto",
+  "stun": [
+    "stun:stun.cloudflare.com:3478"
+  ]
+}

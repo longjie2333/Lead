@@ -1,0 +1,131 @@
+package mobile
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func (s *Service) startRelay(p *session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p.media {
+		// GOST can retain a half-open TCP stream after the browser has lost it.
+		// Only the authenticated main session can replace its own video channel.
+		if p.video != nil {
+			p.video.Close()
+			p.video = nil
+			p.frames = nil
+		}
+		go s.issue(p)
+		return
+	}
+	p.media = true
+	go func() {
+		ln, e := remote(p.ctx, s.cfg, s.cfg.MediaID)
+		if e == nil {
+			srv := httpServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.stream(p, w, r) }))
+			done := context.AfterFunc(p.ctx, func() { srv.Close(); ln.Close() })
+			s.issue(p)
+			srv.Serve(ln)
+			done()
+			srv.Close()
+		}
+		if p.ctx.Err() == nil {
+			s.mu.Lock()
+			p.media = false
+			s.mu.Unlock()
+			s.SendSignal(p.id, `{"type":"relay-error"}`)
+		}
+	}()
+}
+func (s *Service) issue(p *session) {
+	s.mu.Lock()
+	if p.ctx.Err() != nil || s.current != p {
+		s.mu.Unlock()
+		return
+	}
+	p.ticket = secret()
+	p.expires = time.Now().Add(20 * time.Second)
+	b, _ := json.Marshal(map[string]string{"type": "relay-ready", "url": "wss://" + s.cfg.MediaOrigin[8:] + "/video", "ticket": p.ticket})
+	s.mu.Unlock()
+	s.SendSignal(p.id, string(b))
+}
+func (s *Service) stream(p *session, w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/video" || "https://"+r.Host != s.cfg.MediaOrigin {
+		http.NotFound(w, r)
+		return
+	}
+	c, t := s.upgrade(w, r)
+	if c == nil {
+		return
+	}
+	defer c.Close()
+	s.mu.Lock()
+	if s.current != p || p.ctx.Err() != nil || p.video != nil || time.Now().After(p.expires) || p.ticket == "" || subtle.ConstantTimeCompare([]byte(t), []byte(p.ticket)) != 1 {
+		s.mu.Unlock()
+		c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4004, "expired"), time.Now().Add(time.Second))
+		return
+	}
+	p.ticket = ""
+	p.video = c
+	frames := make(chan []byte, 2)
+	p.frames = frames
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if p.video == c {
+			p.frames = nil
+			p.video = nil
+		}
+		s.mu.Unlock()
+	}()
+	done := context.AfterFunc(p.ctx, func() { c.Close() })
+	defer done()
+	c.SetReadDeadline(time.Now().Add(35 * time.Second))
+	c.SetPongHandler(func(string) error { return c.SetReadDeadline(time.Now().Add(35 * time.Second)) })
+	tick := time.NewTicker(12 * time.Second)
+	defer tick.Stop()
+	closed := make(chan struct{})
+	go func() { defer close(closed); c.ReadMessage() }()
+	s.cb.Event("media", p.id, "")
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-tick.C:
+			if c.WriteControl(websocket.PingMessage, nil, time.Now().Add(2*time.Second)) != nil {
+				return
+			}
+		case <-closed:
+			return
+		case b := <-frames:
+			c.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			if c.WriteMessage(websocket.BinaryMessage, b) != nil {
+				return
+			}
+		}
+	}
+}
+
+// PushVideoFrame copies JNI-owned memory before returning. False requests encoder resync.
+func (s *Service) PushVideoFrame(id string, data []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.current
+	if p == nil || p.id != id || !p.active || p.frames == nil || p.ctx.Err() != nil || len(p.frames) == cap(p.frames) {
+		return false
+	}
+	if len(data) > 0 && data[0] == 2 && len(p.frames) > 0 {
+		select {
+		case <-p.frames:
+		default:
+		}
+	}
+	p.frames <- append([]byte(nil), data...)
+	return true
+}

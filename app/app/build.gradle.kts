@@ -1,6 +1,5 @@
 import com.android.build.gradle.internal.api.BaseVariantOutputImpl
-import com.android.build.gradle.internal.tasks.FinalizeBundleTask
-import org.gradle.kotlin.dsl.support.uppercaseFirstChar
+
 import java.util.Properties
 
 plugins {
@@ -24,6 +23,7 @@ android {
         applicationId = "com.lead.remoteassist"
         minSdk = 26
         targetSdk = 36
+        ndk { abiFilters += setOf("arm64-v8a", "armeabi-v7a") }
         versionCode = providers.gradleProperty("versionCode")
             .orElse(providers.environmentVariable("VERSION_CODE"))
             .getOrElse("1")
@@ -32,10 +32,6 @@ android {
             .orElse(providers.environmentVariable("VERSION_NAME"))
             .getOrElse("1.0")
 
-        val defaultServerUrl = providers.gradleProperty("screenShareServerUrl")
-            .orElse(providers.environmentVariable("SCREEN_SHARE_SERVER_URL"))
-            .getOrElse("ws://10.0.2.2:8787/ws")
-        buildConfigField("String", "SCREEN_SHARE_SERVER_URL", "\"$defaultServerUrl\"")
     }
 
     signingConfigs {
@@ -68,7 +64,6 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 
     kotlin {
@@ -84,16 +79,6 @@ android {
         outputs.all {
             (this as BaseVariantOutputImpl).outputFileName = "$packageFileName.apk"
         }
-
-        tasks.named(
-            "sign${flavorName.uppercaseFirstChar()}${buildType.name.uppercaseFirstChar()}Bundle",
-            FinalizeBundleTask::class.java
-        ) {
-            val file = finalBundleFile.asFile.get()
-            val finalFile =
-                File(file.parentFile, "$packageFileName.aab")
-            finalBundleFile.set(finalFile)
-        }
     }
 }
 
@@ -105,6 +90,6 @@ dependencies {
     implementation("org.jetbrains.compose.foundation:foundation:1.10.3")
     implementation("top.yukonga.miuix.kmp:miuix-android:0.8.8")
     implementation("top.yukonga.miuix.kmp:miuix-icons:0.8.8")
-    implementation("com.squareup.okhttp3:okhttp:5.3.2")
+    implementation(files("../../core/lead.aar"))
     implementation("io.github.webrtc-sdk:android:144.7559.05")
 }
