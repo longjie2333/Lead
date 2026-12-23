@@ -4,15 +4,55 @@
 
 ## 快速生成配置
 
-在项目根目录用 PowerShell 7.3 或更高版本执行 `./deploy/New-LeadConfig.ps1 -Domain example.com`，换成自己的基础域名。脚本在用户目录下新建 Lead-Private，自动配对两个随机 UUID 和密码，已有目录不会被覆盖。gost-lead.yaml 合并到服务器，lead.json 只导入本人手机。生成器使用同级名称 lead、lead-media、lead-tunnel，便于使用同一张通配符证书。生成后从下方第 2 步开始。
+在项目根目录用 PowerShell 7.3 或更高版本执行以下命令，将 `example.com` 换成自己的基础域名。
 
-## 一次性设置
+```powershell
+./deploy/New-LeadConfig.ps1 -Domain example.com
+```
 
-1. 复制 [GOST 模板](../deploy/gost.example.yaml) 和 [手机导入模板](../deploy/lead.example.json) 到项目外的私有目录。所有示例域名、认证信息与两个隧道 UUID 都要各自在两份配置里同步替换。密码使用独立的至少 32 个随机字符。模板中的字面密码无法导入。
-2. 配置指向服务器的三个 DNS 名称。网页与视频分别对应 origin 和 mediaOrigin，必须是小写 HTTPS 源地址，不含路径或末尾斜线。server 使用隧道主机和端口，serverName 是隧道证书对应的 DNS 名。证书要受手机和浏览器信任，并覆盖相应域名。示例中 *.example.com 不覆盖 media.lead.example.com，需单列该域名或改成同级域名。
-3. 配置服务端证书和私钥的实际文件路径。按名称合并 services 和 ingresses 到现有配置，避免覆盖已有规则。入口默认使用 443/TCP，若已有 HTTPS 服务占用，改用可用端口并在 origin 和 mediaOrigin 同步加端口，或在既有入口按域名转发到本机 18080。保留 Host、HTTP/1.1 Upgrade 和长连接。不要在公网开放 18080 和 18443。
-4. 隧道默认 8443/TCP，选择 QUIC 时还需同号 UDP。服务端两个传输入口在回环上接入同一个 Tunnel 处理器，避免 TLS 和 QUIC 各有独立路由池。默认 auto 与 tls 均先使用 TLS。选 quic 时先尝试 QUIC，连接失败回退 TLS。外部无需开放 TURN 或视频 UDP 端口范围。
-5. 按原有运维方式加载 GOST 配置。将私有 JSON 安全传给手机，导入后移除下载目录和云盘中的多余副本。APK 只保存经过 Keystore 加密的内容。导入会验证两条隧道能否完成绑定，网页 DNS、路由与证书仍需从浏览器验证。
+脚本在用户目录下新建 `Lead-Private`，生成配对的 `gost-lead.yaml` 和 `lead.json`，包含两个随机 UUID 和专用密码。已有目录不会被覆盖。只将 YAML 合并到现有 GOST 配置，JSON 仅导入本人手机。
+
+也可以手动复制 [GOST 模板](../deploy/gost.example.yaml) 和 [手机模板](../deploy/lead.example.json) 到项目外的私有目录。同步替换两份配置中的示例域名、两个 UUID 和专用密码。建议使用至少 32 个随机字符，APK 会拒绝模板中的占位密码。
+
+## Cloudflare DNS 和证书
+
+以下域名与生成脚本一致，均指向 GOST 服务器的公网地址。
+
+| 域名 | Cloudflare 代理状态 | 用途 |
+| --- | --- | --- |
+| `lead.example.com` | 已代理（橙云） | 网页、信令和控制 |
+| `lead-media.example.com` | 已代理（橙云），也可仅 DNS 直连 | WebSocket 视频中继 |
+| `lead-tunnel.example.com` | **仅 DNS（灰云）** | Android 直连 GOST 原生 TLS / QUIC 隧道 |
+
+Cloudflare 普通代理支持 [WebSocket](https://developers.cloudflare.com/network/websockets/)。即使 `8443` 在 HTTPS 代理端口列表中，普通橙云也无法转发该端口上的 GOST 原生隧道。灰云记录会公开源站 IP。
+
+- **Cloudflare 面板**：启用 Universal SSL 和 WebSockets，将 SSL/TLS 加密模式设为[完全（严格）](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/)。若已有强制缓存规则，给网页和媒体域名设置绕过缓存。
+- **GOST 证书**：建议用 Let's Encrypt 通过 Cloudflare DNS-01 申请 `*.example.com`，三个监听器 `lead-https`、`lead-tls`、`lead-quic` 共用证书。在各自的 `listener.tls` 中将 `certFile` 和 `keyFile` 指向实际完整证书链和私钥，续期后让 GOST 重新加载证书。私钥仅保存在服务器上。
+- **证书范围**：Android 会直接校验 `serverName` 对应的证书，隧道入口不能只用 [Cloudflare Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/)。手动模板里的 `media.lead.example.com` 也超出 `*.example.com` 和常规 Universal SSL 的覆盖范围，建议同步改为上表的同级域名。
+
+## Nginx 已占用 443 时改用 2053
+
+**保留 Nginx 的 443，给 GOST 的网页和媒体入口使用 2053/TCP。** 无需修改 Nginx 或重新构建 APK。若 443 空闲，沿用模板默认值即可，手机端无需添加端口。
+
+1. 在 `gost-lead.yaml` 中找到 `lead-https`，仅将该服务的 `addr` 从 `":443"` 改为 `":2053"`。保留原有 `listener`、`handler` 和 `forwarder`。两个 Ingress 的 `hostname` 仍只填域名。
+2. 在 `lead.json` 中同步修改以下两个字段，保留其余字段。地址使用小写 HTTPS 源地址，不带路径或末尾斜线。
+
+   ```json
+   {
+     "origin": "https://lead.example.com:2053",
+     "mediaOrigin": "https://lead-media.example.com:2053"
+   }
+   ```
+
+3. 在防火墙和云安全组放行 `2053/TCP`。若使用 Docker 桥接网络，在已有 `ports` 列表中映射 `"2053:2053/tcp"`，并保留隧道端口映射。
+
+Cloudflare [支持的 HTTPS 代理端口](https://developers.cloudflare.com/fundamentals/reference/network-ports/)包括 `443`、`2053`、`2083`、`2087`、`2096` 和 `8443`。若 2053 也被占用，可选其他空闲端口并同步修改以上三处。本方案已将 8443 分配给手机隧道。
+
+## 加载配置
+
+1. 按名称合并 `services` 和 `ingresses`，避免覆盖已有规则。若希望保留无端口的邀请链接，也可省略 `lead-https`，由现有 Nginx 在 443 终止 HTTPS，按两个域名反代到 `http://127.0.0.1:18080`，保留原始 Host、HTTP/1.1 Upgrade 和长连接。
+2. 对外开放 `8443/TCP`。手机配置中的 `server` 保持 `lead-tunnel.example.com:8443`，`serverName` 保持 `lead-tunnel.example.com`。`auto` 和 `tls` 使用 TLS，`quic` 需另放行 `8443/UDP`，连接失败时回退 TLS。`18080` 和 `18443` 仅在服务器回环地址监听，无需对公网开放。
+3. 按原有运维方式加载 GOST 配置，将私有 JSON 安全传给手机并导入，移除下载目录和云盘中的多余副本。**重新导入配置会更换邀请链接**，请重新分享。导入成功只说明隧道绑定通过，网页和媒体入口仍需分别验证。
 
 ## 上线检查
 
