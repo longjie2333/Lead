@@ -28,7 +28,7 @@ try {
     go install "golang.org/x/mobile/cmd/gomobile@$mobile"
     go install "golang.org/x/mobile/cmd/gobind@$mobile"
     gomobile init
-    gomobile bind '-target=android/arm64,android/arm' -androidapi 26 -ldflags '-s -w' -o lead.aar .
+    gomobile bind '-target=android/arm64,android/arm,android/amd64' -androidapi 26 -ldflags '-s -w' -o lead.aar .
     Set-Location ../app
     if (-not (Test-Path signing.properties)) { throw 'Create app/signing.properties for a signed release.' }
     $tasks = @(':app:assembleRelease',':app:lintRelease',"-PversionCode=$VersionCode","-PversionName=$VersionName")

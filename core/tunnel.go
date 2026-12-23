@@ -49,8 +49,14 @@ func parse(raw string) (config, error) {
 	}
 	h, p, e := net.SplitHostPort(c.Server)
 	port, err := strconv.ParseUint(p, 10, 16)
-	if e != nil || h == "" || err != nil || port == 0 || c.ServerName == "" || c.Password == "REPLACE_WITH_PRIVATE_PASSWORD" || len(c.Password) < 16 || len(c.Password) > 255 || len(c.Username) == 0 || len(c.Username) > 255 {
+	if e != nil || h == "" || err != nil || port == 0 || c.ServerName == "" || len(c.Username) == 0 || len(c.Username) > 255 {
 		return c, bad
+	}
+	if c.Password == "REPLACE_WITH_PRIVATE_PASSWORD" {
+		return c, errors.New("请替换模板密码，并与 GOST 服务端保持一致")
+	}
+	if len(c.Password) < 16 || len(c.Password) > 255 {
+		return c, errors.New("GOST 密码须为 16–255 字节，请同步修改服务端和手机配置")
 	}
 	switch c.Transport {
 	case "auto", "tls", "quic":

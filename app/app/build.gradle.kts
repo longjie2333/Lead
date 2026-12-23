@@ -23,7 +23,6 @@ android {
         applicationId = "com.lead.remoteassist"
         minSdk = 26
         targetSdk = 36
-        ndk { abiFilters += setOf("arm64-v8a", "armeabi-v7a") }
         versionCode = providers.gradleProperty("versionCode")
             .orElse(providers.environmentVariable("VERSION_CODE"))
             .getOrElse("1")
@@ -49,7 +48,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            ndk { abiFilters += setOf("x86_64", "arm64-v8a", "armeabi-v7a") }
+        }
+
         release {
+            ndk { abiFilters += setOf("arm64-v8a", "armeabi-v7a") }
             if (signingPropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
             }

@@ -50,6 +50,23 @@ func TestRejectEmptyRoute(t *testing.T) {
 		t.Fatal("empty configuration accepted")
 	}
 }
+func TestConfigPassword(t *testing.T) {
+	b, err := os.ReadFile("../deploy/lead.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{14, 15, 16, 255, 256} {
+		raw := strings.Replace(string(b), "REPLACE_WITH_PRIVATE_PASSWORD", strings.Repeat("a", n), 1)
+		err := ValidateConfig(raw)
+		if n >= 16 && n <= 255 {
+			if err != nil {
+				t.Fatalf("%d bytes: %v", n, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "16–255") {
+			t.Fatalf("%d bytes: expected password length error, got %v", n, err)
+		}
+	}
+}
 func TestOrigin(t *testing.T) {
 	s, _ := fixture(t)
 	srv := httptest.NewServer(s.mainHandler())

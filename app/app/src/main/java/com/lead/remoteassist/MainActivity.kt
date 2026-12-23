@@ -61,6 +61,7 @@ class MainActivity : ComponentActivity() {
                 if (uri != null && Lead.stage == Stage.IDLE) {
                     Lead.importing = true
                     thread {
+                        var failure = "无法读取配置，请选择不超过 16384 个字符的 JSON 文件"
                         val data = runCatching {
                             val raw = app.contentResolver.openInputStream(uri)!!.bufferedReader().use { reader ->
                                 val buf = CharArray(16385)
@@ -73,15 +74,23 @@ class MainActivity : ComponentActivity() {
                                 require(n < buf.size)
                                 String(buf,0,n)
                             }
+                            failure = "配置格式无效，请检查 JSON 文件"
                             val imported = SettingsData(raw)
-                            Mobile.probe(raw)
+                            // Probe returns fixed user-facing messages. Never expose file or Keystore exceptions.
+                            try {
+                                Mobile.probe(raw)
+                            } catch (e: Exception) {
+                                failure = e.message ?: "隧道验证失败"
+                                throw e
+                            }
+                            failure = "无法安全保存配置，请检查设备存储和密钥库"
                             imported.save(app)
                             imported
                         }
                         Lead.main.post {
                             Lead.importing = false
                             data.onSuccess { Lead.config = it; settings = false }
-                                .onFailure { Lead.status = "导入失败，请检查配置、网络和证书" }
+                                .onFailure { Lead.status = failure }
                         }
                     }
                 }
