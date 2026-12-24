@@ -65,6 +65,7 @@ internal object Lead {
     var stage by mutableStateOf(Stage.IDLE)
     var allowed by mutableStateOf(false)
     var asking by mutableStateOf(false)
+    var enablingForRequest = false
     var transport by mutableStateOf("")
     var status by mutableStateOf("")
     var inApp = false
@@ -103,12 +104,14 @@ internal object Lead {
     }
     fun control(enable: Boolean) {
         allowed = enable && stage == Stage.SHARING && RemoteControlAccessibilityService.isRunning()
+        enablingForRequest = false
         asking = false
         core?.sendSignal(id,JSONObject().put("type","control-permission-status").put("enabled",allowed).toString())
     }
     fun stop() {
         generation++
         allowed = false
+        enablingForRequest = false
         asking = false
         id = ""
         stage = Stage.IDLE

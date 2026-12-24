@@ -246,7 +246,6 @@ private fun SessionStatus(configured: Boolean, stage: Stage) {
         stage == Stage.REQUEST -> "允许后，对方将看到你的整个屏幕"
         stage == Stage.SHARING && Lead.asking -> "允许后，对方可在本次协助中操作其他应用"
         stage == Stage.SHARING && Lead.allowed -> "切换到其他应用后，对方即可操作"
-        stage == Stage.SHARING -> "切换到其他应用后，对方即可查看屏幕"
         else -> null
     }
     Column(
@@ -296,6 +295,7 @@ private fun ControlCard(accessibilityEnabled: Boolean, onOpenAccessibility: () -
     val (action, onAction) = when {
         Lead.allowed -> "撤销控制" to { Lead.control(false) }
         accessibilityEnabled -> "允许本次控制" to { Lead.control(true) }
+        Lead.asking -> "开启无障碍并允许本次控制" to onOpenAccessibility
         else -> "设置无障碍权限" to onOpenAccessibility
     }
     if (Lead.asking) {

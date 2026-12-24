@@ -8,11 +8,15 @@ import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlin.math.roundToInt
 
 class RemoteControlAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         instance = this
+        if (Lead.enablingForRequest && Lead.asking) Lead.control(true)
     }
 
     override fun onDestroy() {
@@ -91,8 +95,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        @Volatile
-        private var instance: RemoteControlAccessibilityService? = null
+        private var instance by mutableStateOf<RemoteControlAccessibilityService?>(null)
         private val mainHandler = Handler(Looper.getMainLooper())
 
         fun isRunning(): Boolean = instance != null

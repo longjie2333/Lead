@@ -3,6 +3,7 @@ package com.lead.remoteassist
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Intent
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
@@ -10,23 +11,25 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import androidx.lifecycle.Lifecycle
 import mobile.Mobile
 import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
-    private var accessibilityEnabled by mutableStateOf(false)
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -41,6 +44,23 @@ class MainActivity : ComponentActivity() {
         setContent {
             var settings by rememberSaveable { mutableStateOf(false) }
             var pending by rememberSaveable { mutableStateOf("") }
+            if (Lead.stage == Stage.SHARING) {
+                DisposableEffect(window) {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    onDispose { window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+                }
+
+                // Returning from Settings or rotating must not reopen it for the same session.
+                var openedSettings by rememberSaveable { mutableStateOf(false) }
+                LaunchedEffect(Lead.asking) {
+                    if (Lead.asking && !openedSettings && !accessibilityEnabled() &&
+                        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                    ) {
+                        openedSettings = true
+                        openAccessibility()
+                    }
+                }
+            }
             val projection = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
                 if (pending == Lead.id && Lead.stage == Stage.CONSENT) {
                     if (result.resultCode == Activity.RESULT_OK && result.data != null) {
@@ -113,8 +133,8 @@ class MainActivity : ComponentActivity() {
                     }
                     projection.launch(intent)
                 },
-                accessibilityEnabled = accessibilityEnabled,
-                onOpenAccessibility = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                accessibilityEnabled = RemoteControlAccessibilityService.isRunning(),
+                onOpenAccessibility = ::openAccessibility,
                 onCopy = ::copyLink,
                 onShare = ::shareLink,
                 onQualityChange = { quality ->
@@ -133,6 +153,26 @@ class MainActivity : ComponentActivity() {
                 },
             )
         }
+    }
+
+    // An already enabled service may still be binding. It needs explicit session consent.
+    private fun accessibilityEnabled(): Boolean {
+        if (RemoteControlAccessibilityService.isRunning()) return true
+        val service = ComponentName(this, RemoteControlAccessibilityService::class.java)
+        val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        return enabled?.split(':')?.any { ComponentName.unflattenFromString(it) == service } == true
+    }
+
+    private fun openAccessibility() {
+        Lead.enablingForRequest = Lead.asking && !accessibilityEnabled()
+        if (Lead.enablingForRequest) {
+            Toast.makeText(this, "开启 Lead 无障碍服务即允许对方本次控制", Toast.LENGTH_LONG).show()
+        }
+        runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            .onFailure {
+                Lead.enablingForRequest = false
+                Lead.status = "请在系统设置的无障碍服务中打开 Lead Remote Assist"
+            }
     }
 
     private fun copyLink(link: String) {
@@ -156,8 +196,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Lead.inApp = true
-        accessibilityEnabled = RemoteControlAccessibilityService.isRunning()
-        if (Lead.allowed && !accessibilityEnabled) Lead.control(false)
+        if (Lead.enablingForRequest && !accessibilityEnabled()) Lead.enablingForRequest = false
+        if (Lead.allowed && !RemoteControlAccessibilityService.isRunning()) Lead.control(false)
     }
 
     override fun onStop() {
