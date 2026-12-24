@@ -235,6 +235,7 @@ private fun SessionStatus(configured: Boolean, stage: Stage) {
     val title = when {
         !configured -> "远程协助"
         stage == Stage.IDLE -> "准备就绪"
+        Lead.reconnecting -> "等待对方重连"
         stage == Stage.SHARING && Lead.asking -> "对方申请控制"
         stage == Stage.SHARING && Lead.allowed -> "对方可控制屏幕"
         else -> stage.label
@@ -244,6 +245,7 @@ private fun SessionStatus(configured: Boolean, stage: Stage) {
         stage == Stage.IDLE -> "开始等待后，请保持 Lead 在前台"
         stage == Stage.WAITING -> "请保持 Lead 在前台，等待对方打开链接"
         stage == Stage.REQUEST -> "允许后，对方将看到你的整个屏幕"
+        Lead.reconnecting -> "15 分钟内未重连将自动结束协助"
         stage == Stage.SHARING && Lead.asking -> "允许后，对方可在本次协助中操作其他应用"
         stage == Stage.SHARING && Lead.allowed -> "切换到其他应用后，对方即可操作"
         else -> null
@@ -292,6 +294,11 @@ private fun LinkAction(icon: ImageVector, text: String, onClick: () -> Unit, mod
 
 @Composable
 private fun ControlCard(accessibilityEnabled: Boolean, onOpenAccessibility: () -> Unit) {
+    if (Lead.reconnecting && !Lead.allowed && !Lead.asking) return
+    if (Lead.reconnecting && Lead.asking) {
+        TextButton("拒绝控制", { Lead.control(false) }, Modifier.fillMaxWidth())
+        return
+    }
     val (action, onAction) = when {
         Lead.allowed -> "撤销控制" to { Lead.control(false) }
         accessibilityEnabled -> "允许本次控制" to { Lead.control(true) }
@@ -333,7 +340,7 @@ private fun SettingsPage(
         Card(Modifier.fillMaxWidth()) {
             BasicComponent(
                 title = config.link.substringBefore("/#"),
-                summary = Lead.transport.ifEmpty { Lead.stage.label },
+                summary = if (Lead.reconnecting) "等待对方重连" else Lead.transport.ifEmpty { Lead.stage.label },
                 startAction = { Icon(MiuixIcons.Link, null, Modifier.padding(end = 14.dp), tint = MiuixTheme.colorScheme.primary) },
             )
         }

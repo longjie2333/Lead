@@ -1,6 +1,12 @@
 # Lead 1.0.0-beta.1 验证报告
 
-## 本地验证结果
+## 共享授权与断线重连回归
+
+- Android 独立模拟器使用模拟信令和系统录屏。编码画面可见 Lead 和系统无障碍设置。收到申请后首次开启服务即允许本次控制，服务已开启时需单独确认。断线期间撤销控制后，恢复连接时 controlEnabled 为 false，录屏启动时间未变。停止协助后系统录屏结束。
+- Go 与本地 GOST 连续 10 轮通过。测试直接切断主连接，检查旧媒体通道关闭、原网页重连、视频恢复与主动停止。为覆盖 GOST 半开连接，集成测试把心跳超时缩至 2 秒。正式参数为 35 秒，另用正式参数验证了一次。重连有效期默认 15 分钟，单元测试将其缩至 500 毫秒验证过期。
+- Edge 验证 WebRTC、DataChannel、H.264 和 JPEG。模拟第一次重连失败后恢复画面与控制，第二次断线期间撤销控制，恢复后只能查看。
+
+## 单 APK 初版的本地验证结果
 
 验证环境为 Windows、Go 1.27.4、GOST 3.3.3、Node 24、Edge 156、JDK 17、NDK 28.2.13676358。实际公网 GOST 配置没有改动。没有连接 Android 或 iPhone 真机，以下结果只覆盖构建、本机协议和桌面浏览器。
 
@@ -19,7 +25,7 @@
 ## 可重复验证
 
 1. 先在根目录运行 npm ci --prefix web 和 npm run build --prefix web，让 go:embed 可以找到网页。在 core 目录执行 go test ./... 和 go vet ./...。
-2. 需要运行 TestGOST 时，将 GOST 示例配置复制到临时目录，将公开监听地址改成 127.0.0.1:19443 与 127.0.0.1:19444，保留内部 18080 和 18443。将示例密码替换为测试文件里的 loopback-integration-pass。仅限回环环境。配置测试证书，SAN 包含模板中三个域名，私钥仅交给测试进程。启动 GOST 后将 LEAD_TEST_CERT 环境变量设为本次测试的 PEM 证书路径。运行 go test -timeout 100s -count=50 ./...，结束后关闭测试进程。
+2. 需要运行 TestGOST 时，将 GOST 示例配置复制到临时目录，将公开监听地址改成 127.0.0.1:19443 与 127.0.0.1:19444，保留内部 18080 和 18443。将示例密码替换为测试文件里的 loopback-integration-pass。仅限回环环境。配置测试证书，SAN 包含模板中三个域名，私钥仅交给测试进程。启动 GOST 后将 LEAD_TEST_CERT 环境变量设为本次测试的 PEM 证书路径。运行 go test -timeout 80s -count=10 ./...，结束后关闭测试进程。
 3. 浏览器测试需要 playwright-core 1.66.1 和 FFmpeg。可将 playwright-core 安装到临时 npm 项目，把 NODE_PATH 指向该项目的 node_modules。将 BROWSER_BIN、FFMPEG_BIN 指向 Chromium 系浏览器及 FFmpeg 的可执行文件，根目录运行 node web/tests/browser.mjs。
 
 ## 仍需真机和真实网络验收

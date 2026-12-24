@@ -33,12 +33,17 @@ type Service struct {
 	current  *session
 	once     sync.Once
 	attempts []time.Time
+	grace    time.Duration
+	pongWait time.Duration
 }
 
 type session struct {
 	id      string
 	conn    *websocket.Conn
 	active  bool
+	resume  string
+	timer   *time.Timer
+	until   time.Time
 	out     chan []byte
 	media   bool
 	ticket  string
@@ -63,14 +68,20 @@ func NewService(raw, invite string, cb Events) (*Service, error) {
 		return nil, errors.New("invalid invite or callback")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Service{ctx: ctx, cancel: cancel, cfg: c, token: invite, cb: cb}, nil
+	return &Service{
+		ctx: ctx, cancel: cancel, cfg: c, token: invite, cb: cb,
+		grace: 15 * time.Minute, pongWait: 35 * time.Second,
+	}, nil
 }
 func (s *Service) Start() { s.once.Do(func() { go s.serve() }) }
 func (s *Service) Stop() {
-	s.cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p := s.current; p != nil {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		p.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4000, "ended"), time.Now().Add(250*time.Millisecond))
 		p.cancel()
 		p.conn.Close()
 		if p.video != nil {
@@ -78,6 +89,7 @@ func (s *Service) Stop() {
 		}
 		s.current = nil
 	}
+	s.cancel()
 }
 func (s *Service) serve() {
 	delay := time.Second
@@ -91,14 +103,6 @@ func (s *Service) serve() {
 			srv.Serve(ln)
 			srv.Close()
 			done()
-			s.mu.Lock()
-			busy := s.current != nil
-			s.mu.Unlock()
-			if busy {
-				s.Stop()
-				s.cb.Event("offline", "", "")
-				return
-			}
 		}
 		if s.ctx.Err() != nil {
 			return
@@ -137,20 +141,23 @@ func (s *Service) mainHandler() http.Handler {
 		static.ServeHTTP(w, r)
 	})
 }
-func (s *Service) upgrade(w http.ResponseWriter, r *http.Request) (*websocket.Conn, string) {
+
+type handshake struct{ Token, Resume string }
+
+func (s *Service) upgrade(w http.ResponseWriter, r *http.Request) (*websocket.Conn, handshake) {
+	var auth handshake
 	u := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == s.cfg.Origin }}
 	c, e := u.Upgrade(w, r, nil)
 	if e != nil {
-		return nil, ""
+		return nil, auth
 	}
 	c.SetReadLimit(1024)
 	c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	var auth struct{ Token string }
 	if c.ReadJSON(&auth) != nil {
 		c.Close()
-		return nil, ""
+		return nil, auth
 	}
-	return c, auth.Token
+	return c, auth
 }
 func reject(c *websocket.Conn, msg string) {
 	c.SetWriteDeadline(time.Now().Add(time.Second))
@@ -169,47 +176,61 @@ func (s *Service) signal(w http.ResponseWriter, r *http.Request) {
 	}
 	s.attempts = append(s.attempts, now)
 	s.mu.Unlock()
-	c, t := s.upgrade(w, r)
+	c, auth := s.upgrade(w, r)
 	if c == nil {
 		return
 	}
 	defer c.Close()
-	if subtle.ConstantTimeCompare([]byte(t), []byte(s.token)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(auth.Token), []byte(s.token)) != 1 {
 		reject(c, "邀请链接无效")
 		return
 	}
 	s.mu.Lock()
-	if s.current != nil || s.ctx.Err() != nil {
+	prev := s.current
+	if s.ctx.Err() != nil || (prev != nil && auth.Resume == "") {
 		s.mu.Unlock()
 		reject(c, "设备忙碌")
 		return
 	}
-	ctx, cancel := context.WithCancel(s.ctx)
-	p := &session{id: secret(), conn: c, out: make(chan []byte, 64), ctx: ctx, cancel: cancel}
-	s.current = p
-	s.mu.Unlock()
-	defer func() {
-		cancel()
-		s.mu.Lock()
-		active := p.active
-		if s.current == p {
-			s.current = nil
-			if active {
-				s.cancel()
-			}
+	if auth.Resume != "" {
+		if prev == nil || !prev.active || subtle.ConstantTimeCompare([]byte(auth.Resume), []byte(prev.resume)) != 1 ||
+			(prev.timer != nil && !time.Now().Before(prev.until)) {
+			s.mu.Unlock()
+			reject(c, "协助已结束")
+			return
 		}
-		s.mu.Unlock()
-		s.cb.Event("closed", p.id, "")
-	}()
+		if prev.timer == nil {
+			// The phone may still be waiting for the previous socket's pong.
+			s.mu.Unlock()
+			c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4001, "retry"), time.Now().Add(time.Second))
+			return
+		}
+		prev.timer.Stop()
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	p := &session{id: secret(), resume: auth.Resume, conn: c, out: make(chan []byte, 64), ctx: ctx, cancel: cancel}
+	s.current = p
+	if prev != nil {
+		s.activate(p)
+	} else {
+		p.resume = secret()
+	}
+	s.mu.Unlock()
+	defer s.disconnect(p)
 	c.SetReadLimit(65536)
-	refresh := func(string) error { return c.SetReadDeadline(time.Now().Add(35 * time.Second)) }
+	refresh := func(string) error { return c.SetReadDeadline(time.Now().Add(s.pongWait)) }
 	refresh("")
 	c.SetPongHandler(refresh)
-	go writer(p)
-	s.SendSignal(p.id, `{"type":"waiting"}`)
-	s.cb.Event("request", p.id, "")
-	timeout := time.AfterFunc(90*time.Second, func() { s.Reject(p.id) })
-	defer timeout.Stop()
+	go writer(p, s.pongWait/3)
+	if prev != nil {
+		s.cb.Event("resumed", p.id, prev.id)
+	} else {
+		waiting, _ := json.Marshal(map[string]string{"type": "waiting", "resume": p.resume})
+		s.SendSignal(p.id, string(waiting))
+		s.cb.Event("request", p.id, "")
+		timeout := time.AfterFunc(90*time.Second, func() { s.Reject(p.id) })
+		defer timeout.Stop()
+	}
 	for {
 		_, data, e := c.ReadMessage()
 		if e != nil {
@@ -235,8 +256,44 @@ func (s *Service) signal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
-func writer(p *session) {
-	tick := time.NewTicker(12 * time.Second)
+
+// Tear down every transport on loss. Only the approved session can be resumed.
+func (s *Service) disconnect(p *session) {
+	s.mu.Lock()
+	if s.current != p || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	p.cancel()
+	if !p.active {
+		s.current = nil
+		s.mu.Unlock()
+		s.cb.Event("closed", p.id, "")
+		return
+	}
+	s.mu.Unlock()
+	s.cb.Event("paused", p.id, "")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current != p || s.ctx.Err() != nil {
+		return
+	}
+	p.until = time.Now().Add(s.grace)
+	p.timer = time.AfterFunc(s.grace, func() {
+		s.mu.Lock()
+		if s.current != p || s.ctx.Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+		s.current = nil
+		s.cancel()
+		s.mu.Unlock()
+		s.cb.Event("closed", p.id, "")
+	})
+}
+
+func writer(p *session, pingInterval time.Duration) {
+	tick := time.NewTicker(pingInterval)
 	defer tick.Stop()
 	defer p.conn.Close()
 	for {
@@ -262,10 +319,14 @@ func (s *Service) Approve(id string) bool {
 	if p == nil || p.id != id || p.ctx.Err() != nil || p.active {
 		return false
 	}
-	p.active = true
-	b, _ := json.Marshal(map[string]any{"type": "config", "iceServers": []any{map[string]any{"urls": s.cfg.Stun}}})
-	p.out <- b
+	s.activate(p)
 	return true
+}
+
+func (s *Service) activate(p *session) {
+	p.active = true
+	b, _ := json.Marshal(map[string]any{"type": "config", "resume": p.resume, "iceServers": []any{map[string]any{"urls": s.cfg.Stun}}})
+	p.out <- b
 }
 func (s *Service) Reject(id string) {
 	s.mu.Lock()
@@ -279,7 +340,7 @@ func (s *Service) Reject(id string) {
 func (s *Service) SendSignal(id, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if p := s.current; p != nil && p.id == id {
+	if p := s.current; p != nil && p.id == id && p.ctx.Err() == nil {
 		select {
 		case p.out <- []byte(body):
 		default:

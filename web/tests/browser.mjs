@@ -74,11 +74,21 @@ try {
     }
     const packet = frame(jpeg)
     let requestedJpeg = false
+    let main, attempts = 0
+    const controls = []
     await page.routeWebSocket('wss://lead.example.com/ws',ws => ws.onMessage(raw => {
       const m = JSON.parse(raw)
       if (m.token) {
-        ws.send(JSON.stringify({type:'config',iceServers:[]}))
-        ws.send(JSON.stringify({type:'stream-info',forceRelay:jpeg}))
+        main = ws
+        attempts++
+        if (attempts > 1 && m.resume !== 'session-test') errors.push('missing resume key')
+        if (attempts === 2) return ws.close({code:4001})
+        ws.send(JSON.stringify({type:'config',iceServers:[],resume:'session-test'}))
+        ws.send(JSON.stringify({type:'stream-info',forceRelay:jpeg,controlEnabled:attempts < 4}))
+      }
+      if (m.type==='control') {
+        controls.push(m.action)
+        ws.send(JSON.stringify({type:'control-ack',action:m.action,ok:true}))
       }
       if (m.type==='relay') ws.send(JSON.stringify({type:'relay-ready',ticket:'test',url:'wss://media.lead.example.com/video'}))
       if (m.type==='jpeg') requestedJpeg = true
@@ -87,6 +97,31 @@ try {
     await page.goto(origin+'/#/r/'+'a'.repeat(43))
     await page.waitForFunction(() => document.querySelector('canvas')?.getContext('2d').getImageData(50,50,1,1).data[0]>180, null,{timeout:10000})
     assert.equal(requestedJpeg,jpeg)
+    if (jpeg) {
+      await main.close({code:1011})
+      await page.getByText('连接中断，正在重连').waitFor({timeout:3000})
+      await page.locator('[title="主页"]').click()
+      assert.deepEqual(controls,[])
+      await page.waitForFunction(() => document.querySelector('canvas').getContext('2d').getImageData(50,50,1,1).data[0]>180, null,{timeout:10000})
+      assert.equal(attempts,3)
+      await page.locator('[title="主页"]').click()
+      await page.locator('[title="连接监控"]').click()
+      await page.getByText('主页', {exact:true}).waitFor({timeout:3000})
+      await page.locator('[title="连接监控"]').click()
+      assert.deepEqual(controls,['home'])
+      // The phone revoked control while the viewer was offline.
+      await main.close({code:1011})
+      await page.getByText('连接中断，正在重连').waitFor({timeout:3000})
+      await page.getByRole('status').waitFor({state:'hidden',timeout:10000})
+      assert.equal(attempts,4)
+      await page.locator('[title="控制设置"]').click()
+      await page.getByText('申请控制', {exact:true}).waitFor({timeout:3000})
+      await page.locator('[title="主页"]').click()
+      assert.deepEqual(controls,['home'])
+      await main.close({code:4000})
+      await page.getByText('协助已结束').waitFor({timeout:3000})
+      console.log('Signaling reconnect, permission restore, revocation and stop passed')
+    }
     assert.deepEqual(errors,[])
     console.log(jpeg?'JPEG fallback passed':'H.264 WebCodecs passed')
     await page.close()

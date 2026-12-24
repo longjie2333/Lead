@@ -103,7 +103,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         fun perform(action: String, payload: Map<String, Double> = emptyMap(), durationMs: Long = 120L, callback: (Boolean) -> Unit) {
             val current = Lead.id
             mainHandler.post {
-                if (current != Lead.id || !Lead.allowed || Lead.inApp) return@post callback(false)
+                if (current != Lead.id || Lead.reconnecting || !Lead.allowed || Lead.inApp) return@post callback(false)
                 val service = instance
                 if (service == null) {
                     callback(false)
@@ -139,7 +139,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, callback: (Boolean) -> Unit) {
             val current = Lead.id
             mainHandler.post {
-                if (current != Lead.id || !Lead.allowed || Lead.inApp) return@post callback(false)
+                if (current != Lead.id || Lead.reconnecting || !Lead.allowed || Lead.inApp) return@post callback(false)
                 val service = instance
                 if (service == null) {
                     callback(false)

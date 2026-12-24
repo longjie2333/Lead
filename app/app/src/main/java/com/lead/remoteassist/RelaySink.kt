@@ -59,7 +59,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         lastNs = 0L
         fps = 8
         releaseCodec()
-        Lead.main.post { if (Lead.id == session) Lead.transport = "JPEG 中继" }
+        Lead.main.post { if (!closed && Lead.id == session) Lead.transport = "JPEG 中继" }
     }
     private fun sync() {
         syncing = true
@@ -76,7 +76,12 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
                     if (jpeg) sendJpeg(frame) else encode(frame)
                 }
             } catch (_: Exception) {
-                if (!jpeg) fallback() else Lead.main.post { if (session == Lead.id) { Lead.status = "视频编码失败"; Lead.stop() } }
+                if (!jpeg) fallback() else Lead.main.post {
+                    if (!closed && session == Lead.id) {
+                        Lead.status = "视频编码失败"
+                        Lead.stop()
+                    }
+                }
             } finally { frame.release(); busy.set(false) }
         }) { frame.release(); busy.set(false) }
     }

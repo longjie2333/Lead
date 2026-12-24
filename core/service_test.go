@@ -76,25 +76,31 @@ func TestOrigin(t *testing.T) {
 		t.Fatal("unexpected origin accepted")
 	}
 }
-func TestSession(t *testing.T) {
-	s, es := fixture(t)
+func signaling(t *testing.T, s *Service) func(string, string) *websocket.Conn {
+	t.Helper()
 	server := httptest.NewServer(s.mainHandler())
-	defer server.Close()
-	connect := func(token string) *websocket.Conn {
+	t.Cleanup(server.Close)
+	return func(token, resume string) *websocket.Conn {
+		t.Helper()
 		c, _, e := websocket.DefaultDialer.Dial("ws"+server.URL[4:]+"/ws", http.Header{"Host": {"lead.example.com"}, "Origin": {s.cfg.Origin}})
 		if e != nil {
 			t.Fatal(e)
 		}
 		t.Cleanup(func() { c.Close() })
 		c.SetReadDeadline(time.Now().Add(3 * time.Second))
-		c.WriteJSON(map[string]string{"token": token})
+		c.WriteJSON(map[string]string{"token": token, "resume": resume})
 		return c
 	}
-	expect(t, connect(secret()), "error")
-	a := connect(s.token)
+}
+
+func TestSession(t *testing.T) {
+	s, es := fixture(t)
+	connect := signaling(t, s)
+	expect(t, connect(secret(), ""), "error")
+	a := connect(s.token, "")
 	expect(t, a, "waiting")
 	id := es.wait(t, "request")
-	expect(t, connect(s.token), "error")
+	expect(t, connect(s.token, ""), "error")
 	a.WriteJSON(map[string]string{"type": "control"})
 	time.Sleep(50 * time.Millisecond)
 	if len(es) != 0 {
@@ -102,7 +108,7 @@ func TestSession(t *testing.T) {
 	}
 	s.Reject(id)
 	es.wait(t, "closed")
-	b := connect(s.token)
+	b := connect(s.token, "")
 	expect(t, b, "waiting")
 	id2 := es.wait(t, "request")
 	if s.Approve(id) || !s.Approve(id2) {
@@ -110,9 +116,48 @@ func TestSession(t *testing.T) {
 	}
 	expect(t, b, "config")
 	s.Stop()
-	if _, _, e := b.ReadMessage(); e == nil {
+	if _, _, e := b.ReadMessage(); !websocket.IsCloseError(e, 4000) {
 		t.Fatal("session not revoked")
 	}
+}
+
+func TestResume(t *testing.T) {
+	s, es := fixture(t)
+	if s.grace != 15*time.Minute {
+		t.Fatal("unexpected reconnect interval")
+	}
+	s.grace = 500 * time.Millisecond
+	connect := signaling(t, s)
+	first := connect(s.token, "")
+	key := expect(t, first, "waiting")["resume"].(string)
+	id := es.wait(t, "request")
+	expect(t, connect(s.token, key), "error")
+	if !s.Approve(id) || expect(t, first, "config")["resume"] != key {
+		t.Fatal("approval failed")
+	}
+	if _, _, err := connect(s.token, key).ReadMessage(); !websocket.IsCloseError(err, 4001) {
+		t.Fatal("replaced live connection")
+	}
+	first.Close()
+	es.wait(t, "paused")
+	expect(t, connect(s.token, ""), "error")
+	expect(t, connect(s.token, secret()), "error")
+	expect(t, connect(secret(), key), "error")
+	second := connect(s.token, key)
+	expect(t, second, "config")
+	newID := es.wait(t, "resumed")
+	if newID == id {
+		t.Fatal("reused transport id")
+	}
+	s.SendSignal(id, `{"type":"stale"}`)
+	second.WriteJSON(map[string]string{"type": "ping"})
+	expect(t, second, "pong")
+	second.Close()
+	es.wait(t, "paused")
+	if es.wait(t, "closed") != newID || s.ctx.Err() == nil {
+		t.Fatal("reconnect timeout did not release session")
+	}
+	expect(t, connect(s.token, key), "error")
 }
 func expect(t *testing.T, c *websocket.Conn, kind string) map[string]any {
 	t.Helper()
@@ -137,6 +182,8 @@ func TestGOST(t *testing.T) {
 	pool.AppendCertsFromPEM(pem)
 	s, es := fixture(t)
 	s.cfg.roots = pool
+	// An abrupt disconnect can leave a half-open GOST stream until the heartbeat expires.
+	s.pongWait = 2 * time.Second
 	s.cfg.Server = "127.0.0.1:19444"
 	q, e := bind(s.ctx, s.cfg, s.cfg.MediaID, true)
 	if e != nil {
@@ -159,24 +206,25 @@ func TestGOST(t *testing.T) {
 		t.Fatal(resp.Status)
 	}
 	ws := websocket.Dialer{TLSClientConfig: tc, NetDialContext: dial, HandshakeTimeout: 4 * time.Second}
-	open := func(url, token string) *websocket.Conn {
+	open := func(url, token, resume string) *websocket.Conn {
 		c, _, e := ws.Dial(url, http.Header{"Origin": {s.cfg.Origin}})
 		if e != nil {
 			t.Fatal(e)
 		}
 		t.Cleanup(func() { c.Close() })
 		c.SetReadDeadline(time.Now().Add(8 * time.Second))
-		c.WriteJSON(map[string]string{"token": token})
+		c.WriteJSON(map[string]string{"token": token, "resume": resume})
 		return c
 	}
-	main := open(strings.Replace(s.cfg.Origin, "https", "wss", 1)+"/ws", s.token)
+	signalURL := strings.Replace(s.cfg.Origin, "https", "wss", 1) + "/ws"
+	main := open(signalURL, s.token, "")
 	expect(t, main, "waiting")
 	id := es.wait(t, "request")
 	s.Approve(id)
-	expect(t, main, "config")
+	key := expect(t, main, "config")["resume"].(string)
 	main.WriteJSON(map[string]string{"type": "relay"})
 	m := expect(t, main, "relay-ready")
-	v := open(m["url"].(string), m["ticket"].(string))
+	v := open(m["url"].(string), m["ticket"].(string), "")
 	es.wait(t, "media")
 	if !s.PushVideoFrame(id, []byte("frame")) {
 		t.Fatal("frame rejected")
@@ -191,19 +239,37 @@ func TestGOST(t *testing.T) {
 	if next["ticket"] == m["ticket"] {
 		t.Fatal("media ticket reused")
 	}
-	old := open(m["url"].(string), m["ticket"].(string))
+	old := open(m["url"].(string), m["ticket"].(string), "")
 	if _, _, e := old.ReadMessage(); !websocket.IsCloseError(e, 4004) {
 		t.Fatal("old media ticket accepted")
 	}
-	resumed := open(next["url"].(string), next["ticket"].(string))
+	resumed := open(next["url"].(string), next["ticket"].(string), "")
 	es.wait(t, "media")
 	main.WriteJSON(map[string]string{"type": "ping"})
 	expect(t, main, "pong")
+	main.Close()
+	es.wait(t, "paused")
+	if _, _, e := resumed.ReadMessage(); e == nil || strings.Contains(e.Error(), "timeout") {
+		t.Fatal("old media connection survived signal loss")
+	}
+	main = open(signalURL, s.token, key)
+	expect(t, main, "config")
+	newID := es.wait(t, "resumed")
+	main.WriteJSON(map[string]string{"type": "relay"})
+	fresh := expect(t, main, "relay-ready")
+	video := open(fresh["url"].(string), fresh["ticket"].(string), "")
+	es.wait(t, "media")
+	if s.PushVideoFrame(id, []byte("old")) || !s.PushVideoFrame(newID, []byte("new")) {
+		t.Fatal("wrong active media channel")
+	}
+	if _, data, err := video.ReadMessage(); err != nil || string(data) != "new" {
+		t.Fatal("video did not resume", err)
+	}
 	s.Stop()
-	if s.PushVideoFrame(id, []byte("after-stop")) {
+	if s.PushVideoFrame(newID, []byte("after-stop")) {
 		t.Fatal("stale frame accepted")
 	}
-	if _, _, e := resumed.ReadMessage(); e == nil || strings.Contains(e.Error(), "timeout") {
+	if _, _, e := video.ReadMessage(); e == nil || strings.Contains(e.Error(), "timeout") {
 		t.Fatal("video connection not revoked")
 	}
 }

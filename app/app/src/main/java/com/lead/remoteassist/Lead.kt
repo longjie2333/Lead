@@ -66,6 +66,7 @@ internal object Lead {
     var allowed by mutableStateOf(false)
     var asking by mutableStateOf(false)
     var enablingForRequest = false
+    var reconnecting by mutableStateOf(false)
     var transport by mutableStateOf("")
     var status by mutableStateOf("")
     var inApp = false
@@ -90,16 +91,25 @@ internal object Lead {
     }
     private fun event(kind: String, sid: String, body: String) {
         when(kind) {
-            "ready" -> stage = Stage.WAITING
-            "retry" -> stage = Stage.RETRY
-            "offline" -> stop()
+            "ready" -> if (id.isEmpty()) stage = Stage.WAITING
+            "retry" -> if (id.isEmpty()) stage = Stage.RETRY
+            "paused" -> if (sid == id && stage == Stage.SHARING) {
+                reconnecting = true
+                transport = ""
+                share?.pauseViewer()
+            }
+            "resumed" -> if (body == id && reconnecting) {
+                id = sid
+                reconnecting = false
+                share?.resumeViewer(sid)
+            }
             "request" -> { id = sid; stage = Stage.REQUEST }
             "closed" -> if (sid == id) {
                 if (stage == Stage.SHARING || stage == Stage.CONSENT) stop()
                 else { id = ""; stage = Stage.WAITING }
             }
-            "signal" -> if (sid == id) runCatching { share?.signal(JSONObject(body)) }
-            "media" -> if (sid == id) share?.relay()
+            "signal" -> if (sid == id && !reconnecting) runCatching { share?.signal(JSONObject(body)) }
+            "media" -> if (sid == id && !reconnecting) share?.relay()
         }
     }
     fun control(enable: Boolean) {
@@ -110,8 +120,9 @@ internal object Lead {
     }
     fun stop() {
         generation++
-        allowed = false
+        reconnecting = false
         enablingForRequest = false
+        allowed = false
         asking = false
         id = ""
         stage = Stage.IDLE

@@ -40,7 +40,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 class ScreenShareService : Service() {
-    private var sid = ""
+    @Volatile private var sid = ""
     private var relaySink: RelaySink? = null
     private var jpeg = false
     private var answered = false
@@ -157,6 +157,28 @@ class ScreenShareService : Service() {
 
         val stun = Lead.config?.stun
         if (stun != null && stun.length() > 0) updateIceServers(JSONArray().put(JSONObject().put("urls",stun)))
+        connectViewer()
+    }
+
+    internal fun pauseViewer() {
+        val previous = sid
+        sid = ""
+        removePeer(previous)
+        answered = false
+        pendingIce.clear()
+        relaySink?.let { videoTrack?.removeSink(it); it.close() }
+        relaySink = null
+        jpeg = false
+        updateNotification()
+    }
+
+    internal fun resumeViewer(session: String) {
+        sid = session
+        updateNotification()
+        connectViewer()
+    }
+
+    private fun connectViewer() {
         info()
         if (!Lead.forceRelay) createPeerForViewer(sid)
     }
@@ -168,11 +190,13 @@ class ScreenShareService : Service() {
 
     internal fun signal(data: JSONObject) {
         if (sid != Lead.id) return
+        val viewerId = sid
         data.put("viewerId",sid)
         when (data.optString("type")) {
             "answer" -> peers[sid]?.setRemoteDescription(object : SdpObserver by loggingSdpObserver("answer") {
                 override fun onSetSuccess() {
                     Lead.main.post {
+                        if (viewerId != sid) return@post
                         answered = true
                         pendingIce.forEach { peers[sid]?.addIceCandidate(it) }
                         pendingIce.clear()
@@ -209,7 +233,7 @@ class ScreenShareService : Service() {
     }
 
     private fun handleRemoteControl(data: JSONObject, fromDataChannel: Boolean) {
-        if (Lead.inApp || !Lead.allowed || sid != Lead.id || Lead.share !== this || !RemoteControlAccessibilityService.isRunning()) return
+        if (Lead.inApp || Lead.reconnecting || !Lead.allowed || sid != Lead.id || Lead.share !== this || !RemoteControlAccessibilityService.isRunning()) return
         val viewerId = data.optString("viewerId")
         val action = data.optString("action")
         if (action == "pointer") return
@@ -254,7 +278,7 @@ class ScreenShareService : Service() {
             .put("ok", ok)
             .put("message", if (ok) "ok" else "需要在安卓端启用远程控制服务")
         if (preferDataChannel && sendDataChannel(viewerId, ack)) return
-        sendJson(ack)
+        sendJson(ack, viewerId)
     }
 
     private fun createPeerForViewer(viewerId: String) {
@@ -273,11 +297,14 @@ class ScreenShareService : Service() {
                         .put("candidate", candidate.sdp)
                         .put("sdpMid", candidate.sdpMid)
                         .put("sdpMLineIndex", candidate.sdpMLineIndex),
+                    viewerId,
                 )
             }
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
-                if (newState == PeerConnection.PeerConnectionState.CONNECTED) Lead.main.post { if (sid == Lead.id && relaySink == null) Lead.transport = "WebRTC 直连" }
+                if (newState == PeerConnection.PeerConnectionState.CONNECTED) Lead.main.post {
+                    if (viewerId == sid && viewerId == Lead.id && relaySink == null) Lead.transport = "WebRTC 直连"
+                }
             }
 
             override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) {
@@ -286,6 +313,7 @@ class ScreenShareService : Service() {
                         .put("type", "route")
                         .put("localType", candidateType(event.local.sdp))
                         .put("remoteType", candidateType(event.remote.sdp)),
+                    viewerId,
                 )
             }
 
@@ -312,6 +340,7 @@ class ScreenShareService : Service() {
         applySenderProfile(sender, qualityProfile)
         peerConnection.createOffer(object : SdpObserver {
             override fun onCreateSuccess(description: SessionDescription) {
+                if (viewerId != sid) return
                 peerConnection.setLocalDescription(
                     object : SdpObserver {
                         override fun onSetSuccess() {
@@ -319,6 +348,7 @@ class ScreenShareService : Service() {
                                 JSONObject()
                                     .put("type", "offer")
                                     .put("sdp", description.description),
+                                viewerId,
                             )
                         }
 
@@ -366,7 +396,9 @@ class ScreenShareService : Service() {
                 buffer.data.get(bytes)
                 runCatching {
                     val data = JSONObject(String(bytes, StandardCharsets.UTF_8)).put("viewerId", viewerId)
-                    if (data.optString("type") == "control") Lead.main.post { if (relaySink == null) runCatching { handleRemoteControl(data, true) } }
+                    if (data.optString("type") == "control") Lead.main.post {
+                        if (viewerId == sid && relaySink == null) runCatching { handleRemoteControl(data, true) }
+                    }
                 }.onFailure {
                     Log.w(TAG, "Invalid control message")
                 }
@@ -438,8 +470,8 @@ class ScreenShareService : Service() {
         PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
     )
 
-    private fun sendJson(data: JSONObject) {
-        if (sid == Lead.id) bridge?.sendSignal(sid,data.toString())
+    private fun sendJson(data: JSONObject, viewerId: String = sid) {
+        if (viewerId == Lead.id) bridge?.sendSignal(viewerId, data.toString())
     }
 
     private fun candidateType(candidate: String): String {
@@ -486,21 +518,31 @@ class ScreenShareService : Service() {
             even(max(2, (sourceHeight * scale).roundToInt()))
     }
 
-    private fun startForegroundCompat() {
+    private fun shareNotification(): Notification {
         val stopIntent = PendingIntent.getService(
             this,
             0,
             Intent(this, ScreenShareService::class.java).setAction(ACTION_STOP_SHARE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val notification = Notification.Builder(this, CHANNEL_ID)
+        return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("远程协助")
-            .setContentText("正在共享屏幕")
+            .setContentText(if (Lead.reconnecting) "等待对方重连，15 分钟后超时" else "正在共享屏幕")
             .setContentIntent(PendingIntent.getActivity(this,0,Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_IMMUTABLE))
             .setSmallIcon(android.R.drawable.presence_video_online)
             .addAction(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this,android.R.drawable.ic_menu_close_clear_cancel),"停止共享",stopIntent).build())
             .setOngoing(true)
             .build()
+    }
+
+    private fun updateNotification() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, shareNotification())
+    }
+
+    private fun startForegroundCompat() {
+        val notification = shareNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {

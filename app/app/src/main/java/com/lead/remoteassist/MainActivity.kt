@@ -52,8 +52,8 @@ class MainActivity : ComponentActivity() {
 
                 // Returning from Settings or rotating must not reopen it for the same session.
                 var openedSettings by rememberSaveable { mutableStateOf(false) }
-                LaunchedEffect(Lead.asking) {
-                    if (Lead.asking && !openedSettings && !accessibilityEnabled() &&
+                LaunchedEffect(Lead.asking, Lead.reconnecting) {
+                    if (Lead.asking && !Lead.reconnecting && !openedSettings && !accessibilityEnabled() &&
                         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
                     ) {
                         openedSettings = true
@@ -164,7 +164,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openAccessibility() {
-        Lead.enablingForRequest = Lead.asking && !accessibilityEnabled()
+        Lead.enablingForRequest = Lead.asking && !Lead.reconnecting && !accessibilityEnabled()
         if (Lead.enablingForRequest) {
             Toast.makeText(this, "开启 Lead 无障碍服务即允许对方本次控制", Toast.LENGTH_LONG).show()
         }

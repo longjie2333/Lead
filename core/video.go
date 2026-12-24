@@ -60,13 +60,13 @@ func (s *Service) stream(p *session, w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	c, t := s.upgrade(w, r)
+	c, auth := s.upgrade(w, r)
 	if c == nil {
 		return
 	}
 	defer c.Close()
 	s.mu.Lock()
-	if s.current != p || p.ctx.Err() != nil || p.video != nil || time.Now().After(p.expires) || p.ticket == "" || subtle.ConstantTimeCompare([]byte(t), []byte(p.ticket)) != 1 {
+	if s.current != p || p.ctx.Err() != nil || p.video != nil || time.Now().After(p.expires) || p.ticket == "" || subtle.ConstantTimeCompare([]byte(auth.Token), []byte(p.ticket)) != 1 {
 		s.mu.Unlock()
 		c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4004, "expired"), time.Now().Add(time.Second))
 		return
