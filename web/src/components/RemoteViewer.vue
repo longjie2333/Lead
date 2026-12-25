@@ -161,7 +161,11 @@ const visible = ref(false)
 let receiver, deadline, disconnected, pingTimer, ended = false
 let iceDeadline, directAllowed = false
 let localMapped = false, remoteMapped = false
+const token = location.hash.match(/^#\/r\/([A-Za-z0-9_-]{43})$/)?.[1]
+const resumeKey = 'lead-resume:' + token
 let resume = ''
+let approved = false
+let reconnectUntil = 0
 let reconnectTimer, expiryTimer, responseTimer
 let retryDelay = 1000
 const reconnectWindow = 15 * 60 * 1000
@@ -177,7 +181,7 @@ const routeMode = ref('--')
 const routeDetail = ref('--')
 const controlStatus = ref('--')
 const controlEnabled = ref(false)
-const qualityMode = ref(localStorage.getItem('lead-quality-mode') || 'balanced')
+const qualityMode = ref('balanced')
 const controlChannelLabel = ref('WebSocket')
 const statusPanelCollapsed = ref(true)
 const controlPanelCollapsed = ref(true)
@@ -219,7 +223,10 @@ watch(controlPanelCollapsed, async (collapsed) => {
 })
 
 onMounted(() => {
+  try { qualityMode.value = localStorage.getItem('lead-quality-mode') || 'balanced' } catch {}
+  restoreOnReload()
   connectSignaling()
+  window.addEventListener('pagehide', leavePage)
   window.addEventListener('online', retryOnline)
 	window.addEventListener('keydown', handleKeydown)
 	window.addEventListener('resize', resetPanelPositions)
@@ -227,6 +234,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', leavePage)
   window.removeEventListener('online', retryOnline)
 	window.removeEventListener('keydown', handleKeydown)
 	window.removeEventListener('resize', resetPanelPositions)
@@ -404,9 +412,57 @@ function clampPanelPosition(panel, x, y) {
 	}
 }
 
+function saveResume() {
+  try {
+    if (approved && resume) {
+      const until = reconnectUntil || Date.now() + reconnectWindow
+      sessionStorage.setItem(resumeKey, JSON.stringify({resume, until}))
+    } else {
+      sessionStorage.removeItem(resumeKey)
+    }
+  } catch {
+    // In restricted browsers the current page can still reconnect in memory.
+  }
+}
+
+function restoreOnReload() {
+  // A newly opened tab can inherit a copy of its opener's sessionStorage.
+  const reload = performance.getEntriesByType('navigation')[0]?.type === 'reload'
+  if (reload && token) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(resumeKey))
+      if (typeof saved?.resume === 'string' && saved.resume && Number.isFinite(saved.until) && saved.until > Date.now()) {
+        resume = saved.resume
+        approved = true
+        startReconnectWindow(saved.until)
+        return
+      }
+    } catch {}
+  }
+  saveResume()
+}
+
+function leavePage() {
+  // Start the grace period at disconnect even after a long-running stream.
+  if (approved && !reconnectUntil) saveResume()
+  socket?.close()
+}
+
+function startReconnectWindow(until = Date.now() + reconnectWindow) {
+  if (reconnectUntil) return
+  reconnectUntil = until
+  saveResume()
+  expiryTimer = setTimeout(() => {
+    status.value = '重连超时，协助已结束'
+    shutdown()
+  }, until - Date.now())
+}
+
 function shutdown() {
   ended = true
+  approved = false
   resume = ''
+  saveResume()
   clearTimeout(expiryTimer)
   clearTimeout(reconnectTimer)
   closeTransport()
@@ -469,17 +525,13 @@ function lostConnection(code) {
   }
   closeTransport()
   status.value = '连接中断，正在重连'
-  expiryTimer ??= setTimeout(() => {
-    status.value = '重连超时，协助已结束'
-    shutdown()
-  }, reconnectWindow)
+  startReconnectWindow()
   reconnectTimer = setTimeout(connectSignaling, retryDelay)
   retryDelay = Math.min(retryDelay * 2, 10000)
 }
 
 function connectSignaling() {
   reconnectTimer = undefined
-  const token = location.hash.match(/^#\/r\/([A-Za-z0-9_-]{43})$/)?.[1]
   if (!token) { status.value = '请打开完整邀请链接'; shutdown(); return }
   const ws = socket = new WebSocket('wss://' + location.host + '/ws')
   receiver = mediaReceiver(canvasEl.value, data => {
@@ -547,7 +599,10 @@ async function handleSignal(data) {
     status.value = '等待手机确认'
   }
   if (data.type === 'config') {
+    approved = true
     resume = data.resume || ''
+    reconnectUntil = 0
+    saveResume()
     clearTimeout(expiryTimer)
     expiryTimer = undefined
     retryDelay = 1000
@@ -700,7 +755,7 @@ async function updateStats() {
 
 function setQualityMode(mode, notify) {
 	qualityMode.value = qualityOptions.some((option) => option.value === mode) ? mode : 'balanced'
-	localStorage.setItem('lead-quality-mode', qualityMode.value)
+	try { localStorage.setItem('lead-quality-mode', qualityMode.value) } catch {}
 	if (notify) sendQualityMode()
 }
 

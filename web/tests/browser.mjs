@@ -20,7 +20,7 @@ const frame = (jpeg) => {
   return packet
 }
 try {
-  for (const mode of ["p2p","upgrade","h264","jpeg"]) {
+  for (const mode of ["p2p","upgrade","h264","jpeg","expiry"]) {
     const jpeg = mode === "jpeg"
     const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true})
     const errors = []
@@ -94,19 +94,66 @@ try {
       await page.close()
       continue
     }
+    if (mode === 'expiry') {
+      const start = Date.now()
+      const minute = 60000
+      const handshakes = []
+      // Playwright's clock also mocks performance, hiding real reload navigations.
+      await page.addInitScript(start => {
+        Date.now = () => Number(localStorage.getItem('test-now')) || start
+        if (!localStorage.getItem('test-now')) {
+          // A new tab may inherit sessionStorage from its opener.
+          sessionStorage.setItem('lead-resume:' + 'a'.repeat(43), JSON.stringify({resume:'copied',until:start + 60000}))
+        }
+      }, start)
+      await page.routeWebSocket('wss://lead.example.com/ws', ws => ws.onMessage(raw => {
+        const m = JSON.parse(raw)
+        if (!m.token) return
+        handshakes.push(m.resume)
+        if (handshakes.length === 1) ws.send(JSON.stringify({type:'config',resume:'original',iceServers:[]}))
+        else if (m.resume) ws.close({code:4001})
+        else ws.send(JSON.stringify({type:'waiting'}))
+      }))
+      await page.goto(origin+'/#/r/'+'a'.repeat(43))
+      await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('lead-resume:' + 'a'.repeat(43)))?.resume === 'original', null, {timeout:3000})
+      // The stream itself can be older than the reconnect window.
+      for (const minutes of [20, 34, 36]) {
+        await page.evaluate(now => localStorage.setItem('test-now', now), start + minutes * minute)
+        await page.reload()
+        const status = minutes < 35 ? '连接中断，正在重连' : '等待手机确认'
+        await page.getByText(status).waitFor({timeout:3000})
+      }
+      assert.deepEqual(handshakes,[undefined,'original','original',undefined])
+      assert.deepEqual(errors,[])
+      console.log('Long session and fixed reconnect deadline across reloads passed')
+      await page.close()
+      continue
+    }
+    if (mode === 'h264') {
+      await page.addInitScript(() => {
+        for (const storage of ['localStorage','sessionStorage']) {
+          Object.defineProperty(window, storage, {get() { throw new DOMException('Blocked', 'SecurityError') }})
+        }
+      })
+    }
     const packet = frame(jpeg)
     let requestedJpeg = false
     let main, attempts = 0
+    const handshakes = []
     const controls = []
     await page.routeWebSocket('wss://lead.example.com/ws',ws => ws.onMessage(raw => {
       const m = JSON.parse(raw)
       if (m.token) {
         main = ws
         attempts++
-        if (attempts > 1 && m.resume !== 'session-test') errors.push('missing resume key')
+        handshakes.push(m.resume)
+        if (attempts > 1 && attempts <= 5 && m.resume !== 'session-test') {
+          return ws.send(JSON.stringify({type:'error',message:'设备忙碌'}))
+        }
+        if (attempts > 5) return ws.send(JSON.stringify({type:'waiting'}))
         if (attempts === 2) return ws.close({code:4001})
         ws.send(JSON.stringify({type:'config',iceServers:[],resume:'session-test'}))
-        ws.send(JSON.stringify({type:'stream-info',forceRelay:jpeg,controlEnabled:attempts < 4}))
+        ws.send(JSON.stringify({type:'stream-info',forceRelay:jpeg,controlEnabled:attempts < 5}))
       }
       if (m.type==='control') {
         controls.push(m.action)
@@ -120,7 +167,10 @@ try {
     await page.waitForFunction(() => document.querySelector('canvas')?.getContext('2d').getImageData(50,50,1,1).data[0]>180, null,{timeout:10000})
     assert.equal(requestedJpeg,jpeg)
     if (jpeg) {
-      await main.close({code:1011})
+      // Refresh while the old socket is still being released (4001).
+      await page.reload()
+      await page.getByText(/连接中断，正在重连|设备忙碌/).waitFor({timeout:3000})
+      assert.equal(handshakes[1], 'session-test', 'reload lost the approved session')
       await page.getByText('连接中断，正在重连').waitFor({timeout:3000})
       await page.locator('[title="主页"]').click()
       assert.deepEqual(controls,[])
@@ -131,18 +181,26 @@ try {
       await page.getByText('主页', {exact:true}).waitFor({timeout:3000})
       await page.locator('[title="连接监控"]').click()
       assert.deepEqual(controls,['home'])
-      // The phone revoked control while the viewer was offline.
       await main.close({code:1011})
       await page.getByText('连接中断，正在重连').waitFor({timeout:3000})
       await page.getByRole('status').waitFor({state:'hidden',timeout:10000})
       assert.equal(attempts,4)
+      // Refresh again while reconnecting. Control was revoked on the phone.
+      await main.close({code:1011})
+      await page.getByText('连接中断，正在重连').waitFor({timeout:3000})
+      await page.reload()
+      await page.getByRole('status').waitFor({state:'hidden',timeout:10000})
+      assert.equal(attempts,5)
       await page.locator('[title="控制设置"]').click()
       await page.getByText('申请控制', {exact:true}).waitFor({timeout:3000})
       await page.locator('[title="主页"]').click()
       assert.deepEqual(controls,['home'])
       await main.close({code:4000})
       await page.getByText('协助已结束').waitFor({timeout:3000})
-      console.log('Signaling reconnect, permission restore, revocation and stop passed')
+      await page.reload()
+      await page.getByText('等待手机确认').waitFor({timeout:3000})
+      assert.equal(handshakes[5], undefined, 'stopped session survived reload')
+      console.log('Reload, signaling reconnect, permission restore, revocation and stop passed')
     }
     assert.deepEqual(errors,[])
     console.log(jpeg?'JPEG fallback passed':'H.264 WebCodecs passed')
