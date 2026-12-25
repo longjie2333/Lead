@@ -85,7 +85,7 @@ internal object Lead {
     var share: ScreenShareService? = null
     fun start() {
         val settings = config ?: return
-        if (stage != Stage.IDLE || share != null) return
+        if (stage != Stage.IDLE || share != null || importing) return
         val run = ++generation
         stage = Stage.CONNECTING
         runCatching {

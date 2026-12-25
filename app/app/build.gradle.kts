@@ -94,6 +94,8 @@ dependencies {
     implementation("org.jetbrains.compose.foundation:foundation:1.10.3")
     implementation("top.yukonga.miuix.kmp:miuix-android:0.8.8")
     implementation("top.yukonga.miuix.kmp:miuix-icons:0.8.8")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.6.0")
     implementation(files("../../core/lead.aar"))
     implementation("io.github.webrtc-sdk:android:144.7559.05")
 }

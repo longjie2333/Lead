@@ -14,6 +14,24 @@
 
 也可以手动复制 [GOST 模板](../deploy/gost.example.yaml) 和 [手机模板](../deploy/lead.example.json) 到项目外的私有目录。同步替换两份配置中的示例域名、两个 UUID 和专用密码。密码按 UTF-8 编码须为 **16–255 字节**，建议使用 32 个随机 ASCII 字符。手机在连接前会拒绝长度不符的密码和模板占位密码。
 
+## 向手机传递配置
+
+在首次启动页面或「设置」中选择「导入配置」。三种方式均在隧道验证通过后保存配置并生成新的邀请链接。
+
+- **从文件导入** 选择 UTF-8 编码的 `lead.json`，最多 16384 个字符。
+- **从链接导入** 粘贴直接返回同一 JSON 的 HTTPS 地址，或粘贴自带配置的 `lead://config/…` 链接。
+- **扫码导入** 用本地二维码工具将配置链接或 JSON 原文编码为二维码，在手机上扫码后确认导入。配置较大时可将 HTTPS 地址制成二维码。
+
+无需托管文件时，在 `lead.json` 所在目录运行以下 PowerShell 命令，将 UTF-8 JSON 编码成 Base64URL 配置链接并复制到剪贴板。
+
+```powershell
+$json = Get-Content -Raw -Encoding utf8 ./lead.json
+$encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+Set-Clipboard "lead://config/$encoded"
+```
+
+配置链接和二维码可用于获取隧道密码，请通过私密渠道传递。日常远程协助只分享首页生成的邀请链接。
+
 ## 分发时预设 Lead 的控制权限
 
 生成配置时加上 `-BlockSelfControl`，或在手机端 `lead.json` 的顶层设置 `"blockSelfControl": true`。导入后，Lead 在前台时对方只能查看，手机切到其他应用后可继续远程操作。省略该字段或设为 `false` 时，授权后也可直接操作 Lead。

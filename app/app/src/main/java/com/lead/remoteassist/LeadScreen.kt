@@ -65,7 +65,6 @@ private fun MiuixNavigation(content: @Composable () -> Unit) {
 internal fun LeadScreen(
     settings: Boolean,
     onSettingsChange: (Boolean) -> Unit,
-    onImport: () -> Unit,
     onStart: () -> Unit,
     onShareScreen: () -> Unit,
     accessibilityEnabled: Boolean,
@@ -80,6 +79,8 @@ internal fun LeadScreen(
     val config = Lead.config
     val stage = Lead.stage
     val inSettings = settings && config != null
+    var showImport by rememberSaveable { mutableStateOf(false) }
+    val onImport = { showImport = true }
     var reset by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(stage, Lead.asking) {
         if (stage == Stage.REQUEST || Lead.asking) {
@@ -148,6 +149,11 @@ internal fun LeadScreen(
                         }
                     }
                 }
+                ConfigImportDialog(
+                    show = showImport,
+                    onDismiss = { showImport = false },
+                    onImported = { onSettingsChange(false) },
+                )
                 SuperDialog(
                     show = reset && config != null,
                     title = "重置邀请链接？",
@@ -189,7 +195,7 @@ private fun SessionAction(stage: Stage, configured: Boolean, onImport: () -> Uni
     val text = when {
         stage == Stage.SHARING -> "停止协助"
         !idle -> "停止等待"
-        Lead.importing -> "正在验证隧道…"
+        Lead.importing -> "正在导入配置…"
         configured -> "开始等待"
         else -> "导入配置"
     }
@@ -247,7 +253,7 @@ private fun SessionStatus(configured: Boolean, stage: Stage) {
         else -> stage.label
     }
     val hint = when {
-        !configured -> "导入 JSON 配置文件后即可生成邀请链接"
+        !configured -> "导入配置后即可生成邀请链接"
         stage == Stage.IDLE -> "开始等待后，请保持 Lead 在前台"
         stage == Stage.WAITING -> "请保持 Lead 在前台，等待对方打开链接"
         stage == Stage.REQUEST -> "允许后，对方将看到你的整个屏幕"
@@ -371,7 +377,7 @@ private fun SettingsPage(
         }
         Card(Modifier.fillMaxWidth()) {
             SuperArrow(
-                title = if (Lead.importing) "正在验证隧道…" else "导入配置",
+                title = if (Lead.importing) "正在导入配置…" else "导入配置",
                 enabled = idle && !Lead.importing,
                 onClick = onImport,
             )

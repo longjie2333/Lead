@@ -26,8 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.lifecycle.Lifecycle
-import mobile.Mobile
-import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -75,50 +73,10 @@ class MainActivity : ComponentActivity() {
                 }
                 pending = ""
             }
-            val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                if (uri != null && Lead.stage == Stage.IDLE) {
-                    Lead.importing = true
-                    thread {
-                        var failure = "无法读取配置，请选择不超过 16384 个字符的 JSON 文件"
-                        val data = runCatching {
-                            val raw = app.contentResolver.openInputStream(uri)!!.bufferedReader().use { reader ->
-                                val buffer = CharArray(16385)
-                                var count = 0
-                                while (count < buffer.size) {
-                                    val read = reader.read(buffer, count, buffer.size - count)
-                                    if (read < 0) break
-                                    count += read
-                                }
-                                require(count < buffer.size)
-                                String(buffer, 0, count)
-                            }
-                            failure = "配置格式无效，请检查 JSON 文件"
-                            val imported = SettingsData(raw)
-                            try {
-                                Mobile.probe(raw)
-                            } catch (exception: Exception) {
-                                failure = exception.message ?: "隧道验证失败"
-                                throw exception
-                            }
-                            failure = "无法安全保存配置，请检查设备存储和密钥库"
-                            imported.save(app)
-                            imported
-                        }
-                        Lead.main.post {
-                            Lead.importing = false
-                            data.onSuccess {
-                                Lead.config = it
-                                settings = false
-                            }.onFailure { Lead.status = failure }
-                        }
-                    }
-                }
-            }
             val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
             LeadScreen(
                 settings = settings,
                 onSettingsChange = { settings = it },
-                onImport = { picker.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
                 onStart = {
                     if (Build.VERSION.SDK_INT >= 33) notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
                     Lead.start()
