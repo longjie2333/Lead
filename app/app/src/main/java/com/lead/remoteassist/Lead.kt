@@ -22,7 +22,6 @@ import javax.crypto.spec.GCMParameterSpec
 internal data class SettingsData(val raw: String, val invite: String = token()) {
     private val json = JSONObject(raw)
     val link = json.getString("origin") + "/#/r/" + invite
-    val stun = json.optJSONArray("stun")
     companion object {
         private const val ALIAS = "lead-invite-v1"
         private fun token() = Base64.encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) },
@@ -114,6 +113,7 @@ internal object Lead {
     }
     fun control(enable: Boolean) {
         allowed = enable && stage == Stage.SHARING && RemoteControlAccessibilityService.isRunning()
+        if (!allowed) RemoteControlAccessibilityService.clearPending()
         enablingForRequest = false
         asking = false
         core?.sendSignal(id,JSONObject().put("type","control-permission-status").put("enabled",allowed).toString())
@@ -125,6 +125,7 @@ internal object Lead {
         allowed = false
         asking = false
         id = ""
+        RemoteControlAccessibilityService.clearPending()
         stage = Stage.IDLE
         transport = ""
         val previous = core

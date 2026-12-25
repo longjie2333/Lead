@@ -5,13 +5,13 @@
 				class="relative min-h-0 flex-1 overflow-hidden overscroll-none bg-[#050608] m-2"
 		>
       <video
-					ref="videoEl" v-show="!relay" @playing="firstFrame" @loadeddata="firstFrame"
+					ref="videoEl" @playing="firstFrame" @loadeddata="firstFrame"
 					class="block h-full w-full touch-none bg-[#050608] object-contain"
 					autoplay
 					playsinline
 					muted
 			></video>
-      <canvas ref="canvasEl" v-show="relay" class="block h-full w-full object-contain"></canvas>
+      <canvas ref="canvasEl" v-show="relay" class="absolute inset-0 h-full w-full bg-[#050608] object-contain"></canvas>
       <div v-if="!visible" role="status" class="absolute inset-0 grid place-items-center text-sm text-slate-200">{{ status }}</div>
       <div
 					ref="touchLayerEl"
@@ -32,7 +32,7 @@
       <div
 					v-if="!statusPanelCollapsed"
 					data-floating-panel="status"
-					class="absolute z-10"
+					class="pointer-events-none absolute z-10"
 					:style="panelStyle('status')"
 			>
         <div class="flex flex-col gap-0.5 text-xs text-slate-300">
@@ -53,7 +53,7 @@
 						<strong class="min-w-0 break-words font-semibold text-white">{{ routeMode }}</strong>
 					</div>
           <div class="w-max grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-2 px-2 py-1 rounded-lg bg-[#0e1116]/30 shadow-2xl backdrop-blur">
-						<span>候选</span>
+						<span>{{ relay ? '直连' : '候选' }}</span>
 						<strong class="min-w-0 break-words font-semibold text-white">{{ routeDetail }}</strong>
 					</div>
         </div>
@@ -159,6 +159,8 @@ const canvasEl = ref(null)
 const relay = ref(false)
 const visible = ref(false)
 let receiver, deadline, disconnected, pingTimer, ended = false
+let iceDeadline, directAllowed = false
+let localMapped = false, remoteMapped = false
 let resume = ''
 let reconnectTimer, expiryTimer, responseTimer
 let retryDelay = 1000
@@ -193,6 +195,9 @@ const qualityOptions = [
 let socket
 let peerConnection
 let controlChannel
+let controlSequence = 0
+let ackTimer, lastWheel = -Infinity
+let preferSocketUntil = 0
 let iceServers = []
 let statsTimer
 let activePointers = new Map()
@@ -408,10 +413,12 @@ function shutdown() {
 }
 
 function closeTransport() {
+  preferSocketUntil = 0
+  lastWheel = -Infinity
   clearTimeout(responseTimer)
   clearTimeout(deadline)
-  clearTimeout(disconnected)
-  disconnected = null
+  clearTimeout(iceDeadline)
+  directAllowed = false
   clearInterval(pingTimer)
   receiver?.close()
   cleanupPeer()
@@ -427,6 +434,8 @@ function closeTransport() {
 }
 
 function cleanupPeer() {
+	clearTimeout(disconnected)
+	disconnected = null
 	clearInterval(statsTimer)
 	clearTimeout(longPressTimer)
 	statsTimer = undefined
@@ -476,11 +485,10 @@ function connectSignaling() {
   receiver = mediaReceiver(canvasEl.value, data => {
     if (ws === socket) signal(data)
   }, mode => {
-    if (ws !== socket) return
+    if (ws !== socket || !relay.value) return
     visible.value = !!mode
-    routeMode.value = mode ? '中继 · ' + mode : '中继重连中'
+    routeMode.value = mode ? 'GOST WSS · ' + mode : '中继重连中'
     status.value = mode ? '正在协助' : '正在恢复画面'
-    routeDetail.value = 'GOST WSS'
   })
   if (resume) responseTimer = setTimeout(lostConnection, 15000)
   ws.onopen = () => {
@@ -493,21 +501,44 @@ function connectSignaling() {
     responseTimer = setTimeout(lostConnection, 35000)
     queue = queue.then(() => {
       if (ws === socket) return handleSignal(JSON.parse(event.data))
-    }).catch(() => { if (ws === socket) useRelay() })
+    }).catch(error => { if (ws === socket) console.warn('信令处理失败', error.name) })
   }
   ws.onclose = event => {
     if (ws === socket) lostConnection(event.code)
   }
 }
-function useRelay() {
+function startRelay() {
   if (relay.value || ended) return
   clearTimeout(deadline)
-  cleanupPeer()
   visible.value = false
   relay.value = true
+  if (directAllowed) routeDetail.value = '协商中'
   status.value = '正在切换中继'
   signal({type:'relay'})
 }
+
+function finishOnRelay(reason) {
+  if (!directAllowed || ended) return
+  directAllowed = false
+  clearTimeout(iceDeadline)
+  cleanupPeer()
+  candidates = []
+  routeDetail.value = reason
+  signal({type:'relay-only'})
+  startRelay()
+}
+
+function iceTimeout() {
+  if (!peerConnection) return finishOnRelay('未收到 offer')
+  if (peerConnection.connectionState === 'connected') return finishOnRelay('已连接，无首帧')
+  finishOnRelay(iceFailure('ICE 超时'))
+}
+
+function iceFailure(reason) {
+  const missing = [!localMapped && '浏览器', !remoteMapped && '手机'].filter(Boolean)
+  return missing.length ? missing.join('、') + '无 srflx' : reason
+}
+
 async function handleSignal(data) {
   if (data.type === 'error') { status.value = data.message; shutdown(); return }
   if (data.type === 'waiting') {
@@ -523,15 +554,21 @@ async function handleSignal(data) {
     pingTimer = setInterval(() => signal({type:'ping', time:performance.now()}), 2000)
     iceServers = data.iceServers
     status.value = '正在连接'
-    deadline = setTimeout(useRelay, 5000)
+    directAllowed = true
+    localMapped = remoteMapped = false
+    deadline = setTimeout(startRelay, 4000)
+    iceDeadline = setTimeout(iceTimeout, 15000)
   }
   if (data.type === 'stream-info') {
     if (data.qualityMode) setQualityMode(data.qualityMode, false)
     updateControlPermission(data.controlEnabled)
-    if (data.forceRelay) useRelay()
+    if (data.forceRelay) finishOnRelay('仅使用中继')
   }
-  if (data.type === 'relay-ready') { clearTimeout(deadline); relay.value = true; return receiver.open(data) }
-  if (data.type === 'relay-error') {
+  if (relay.value && data.type === 'relay-ready') {
+    clearTimeout(deadline)
+    receiver.open(data)
+  }
+  if (relay.value && data.type === 'relay-error') {
     status.value = '正在恢复视频隧道'
     visible.value = false
     receiver.close()
@@ -540,9 +577,17 @@ async function handleSignal(data) {
     return
   }
   if (relay.value && data.type === 'pong') latency.value = Math.round(performance.now()-data.time)+' ms'
-  if (!relay.value && data.type === 'offer') return acceptOffer(data.sdp)
-  if (!relay.value && data.type === 'candidate') {
-    if (peerConnection?.remoteDescription) await peerConnection.addIceCandidate(data)
+  if (directAllowed && data.type === 'offer' && !peerConnection) {
+    remoteMapped ||= data.sdp.includes(' typ srflx')
+    clearTimeout(iceDeadline)
+    iceDeadline = setTimeout(iceTimeout, 15000)
+    const current = socket
+    try { await acceptOffer(data.sdp) }
+    catch { if (current === socket) finishOnRelay('协商失败') }
+  }
+  if (directAllowed && data.type === 'candidate') {
+    if (data.candidate?.includes(' typ srflx')) remoteMapped = true
+    if (peerConnection?.remoteDescription) await addCandidate(peerConnection, data)
     else candidates.push(data)
   }
   if (!relay.value && data.type === 'route') renderRoute(data.localType,data.remoteType)
@@ -553,6 +598,12 @@ async function handleSignal(data) {
 	}
 
 	if (data.type === 'control-ack') renderControlAck(data)
+}
+
+async function addCandidate(pc, candidate) {
+  // One unusable address must not abort negotiation of the remaining pairs.
+  try { await pc.addIceCandidate(candidate) }
+  catch (error) { if (pc === peerConnection) console.warn('ICE 候选不可用', error.name) }
 }
 
 async function acceptOffer(sdp) {
@@ -572,11 +623,12 @@ async function acceptOffer(sdp) {
 	peerConnection.addEventListener('track', (event) => {
 		if (pc !== peerConnection) return
 		videoEl.value.srcObject = event.streams[0] || new MediaStream([event.track])
-		videoEl.value.play().catch(() => { if (pc === peerConnection) useRelay() })
+		videoEl.value.play().catch(() => { if (pc === peerConnection) finishOnRelay('播放失败') })
 	})
 
 	peerConnection.addEventListener('icecandidate', (event) => {
 		if (pc !== peerConnection || !event.candidate || socket?.readyState !== WebSocket.OPEN) return
+		if (event.candidate.type === 'srflx') localMapped = true
 		socket.send(JSON.stringify({
 			type: 'candidate',
 			candidate: event.candidate.candidate,
@@ -586,16 +638,16 @@ async function acceptOffer(sdp) {
 	})
 
   const check = () => {
-    if (pc !== peerConnection || relay.value) return
+    if (pc !== peerConnection) return
     const state = pc.connectionState || pc.iceConnectionState
-    if (state === 'failed') useRelay()
-    if (state === 'disconnected' && !disconnected) disconnected = setTimeout(useRelay, 3000)
+    if (state === 'failed') finishOnRelay(visible.value && !relay.value ? '连接中断' : iceFailure('ICE 失败'))
+    if (state === 'disconnected' && !disconnected) disconnected = setTimeout(() => finishOnRelay('连接中断'), 3000)
     if (state === 'connected' || state === 'completed') { clearTimeout(disconnected); disconnected = null }
   }
   pc.onconnectionstatechange = pc.oniceconnectionstatechange = check
   await pc.setRemoteDescription({type:'offer', sdp})
   if (pc !== peerConnection) return
-  for (const candidate of candidates.splice(0)) await pc.addIceCandidate(candidate)
+  for (const candidate of candidates.splice(0)) await addCandidate(pc, candidate)
   const answer = await pc.createAnswer()
   await pc.setLocalDescription(answer)
   if (pc !== peerConnection) return
@@ -603,8 +655,17 @@ async function acceptOffer(sdp) {
   statsTimer = setInterval(updateStats, 1000)
 }
 function firstFrame() {
-  if (!peerConnection || relay.value || ended || !videoEl.value?.videoWidth) return
+  if (!peerConnection || ended || !videoEl.value?.videoWidth || videoEl.value.readyState < 2) return
   clearTimeout(deadline)
+  clearTimeout(iceDeadline)
+  if (relay.value) {
+    relay.value = false
+    receiver.close()
+    signal({type:'direct'})
+    routeMode.value = 'WebRTC 直连'
+    routeDetail.value = '--'
+    updateStats()
+  }
   visible.value = true
   status.value = '正在协助'
 }
@@ -613,7 +674,7 @@ async function updateStats() {
 	const pc = peerConnection
 	if (!pc) return
 	const stats = await pc.getStats().catch(() => null)
-	if (!stats || pc !== peerConnection) return
+	if (!stats || pc !== peerConnection || relay.value) return
 	let selectedPair
 	let inbound
 
@@ -667,6 +728,7 @@ function handleKeydown(event) {
 
 function updateControlPermission(enabled) {
 	controlEnabled.value = Boolean(enabled)
+	if (!controlEnabled.value) clearTimeout(ackTimer)
 }
 
 function preventNativeGesture(event) {
@@ -750,6 +812,9 @@ function handleWheel(event) {
 	const point = videoPoint(event)
 	if (!point) return
 	event.preventDefault()
+	const now = performance.now()
+	if (!event.deltaY || now - lastWheel < 180) return
+	lastWheel = now
 	const delta = Math.sign(event.deltaY) * 0.18
 	sendControl({
 		action: 'swipe',
@@ -802,32 +867,38 @@ function finishGesture() {
 	})
 }
 
-function sendControl(command, options = {}) {
-  if (!controlEnabled.value || !visible.value || command.action === 'pointer') return
-	const message = JSON.stringify({type: 'control', source: 'datachannel', ...command})
-	if (controlChannel?.readyState === 'open') {
-		controlChannel.send(message)
-		if (!options.silent) controlStatus.value = controlActionLabel(command.action)
-		return
+function sendControl(command) {
+	if (!controlEnabled.value || !visible.value || socket?.readyState !== WebSocket.OPEN) return
+	const requestId = ++controlSequence
+	const message = JSON.stringify({type: 'control', requestId, ...command})
+	let sentDirect = false
+	if (!relay.value && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
+		&& performance.now() >= preferSocketUntil && controlChannel.bufferedAmount < 8192) {
+		try {
+			controlChannel.send(message)
+			sentDirect = true
+		} catch { preferSocketUntil = performance.now() + 5000 }
 	}
-
-	if (socket?.readyState === WebSocket.OPEN) {
-		socket.send(JSON.stringify({type: 'control', source: 'websocket-fallback', ...command}))
-		if (!options.silent) controlStatus.value = controlActionLabel(command.action)
-		return
-	}
-
-	controlStatus.value = '未连接'
+	if (!sentDirect) socket.send(message)
+	controlChannelLabel.value = sentDirect ? 'DataChannel' : 'WebSocket'
+	controlStatus.value = '等待确认'
+	clearTimeout(ackTimer)
+	ackTimer = setTimeout(() => {
+		// A late ACK can mean the action already ran. Only switch subsequent commands.
+		if (sentDirect) preferSocketUntil = performance.now() + 5000
+		controlStatus.value = '操作未确认'
+	}, 2000 + (command.durationMs || 0))
 }
 
 function renderControlAck(data) {
+	if (!controlEnabled.value || (data.requestId && data.requestId !== controlSequence)) return
+	clearTimeout(ackTimer)
 	controlStatus.value = data.ok ? controlActionLabel(data.action) : data.message
 }
 
 function renderControlChannel() {
-	const ready = controlChannel?.readyState === 'open'
+	const ready = !relay.value && controlChannel?.readyState === 'open'
 	controlChannelLabel.value = ready ? 'DataChannel' : 'WebSocket'
-	if (ready) controlStatus.value = 'DataChannel'
 }
 
 function controlActionLabel(action) {
@@ -878,12 +949,12 @@ function renderRoute(localType, remoteType) {
 	const local = localType || '--'
 	const remote = remoteType || '--'
 	routeDetail.value = `${local} -> ${remote}`
-	if (local === 'srflx' || remote === 'srflx') {
+	if ([local, remote].some(type => type === 'srflx' || type === 'prflx')) {
 		routeMode.value = '公网直连'
 		return
 	}
 	if (local === 'host' || remote === 'host') {
-		routeMode.value = '局域网直连'
+		routeMode.value = 'WebRTC 直连'
 		return
 	}
 	routeMode.value = '--'

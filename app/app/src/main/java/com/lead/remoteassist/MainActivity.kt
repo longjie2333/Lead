@@ -196,6 +196,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Lead.inApp = true
+        RemoteControlAccessibilityService.clearPending()
         if (Lead.enablingForRequest && !accessibilityEnabled()) Lead.enablingForRequest = false
         if (Lead.allowed && !RemoteControlAccessibilityService.isRunning()) Lead.control(false)
     }

@@ -20,7 +20,10 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        if (instance === this) { instance = null; Lead.control(false) }
+        if (instance === this) {
+            Lead.control(false)
+            instance = null
+        }
         super.onDestroy()
     }
 
@@ -63,20 +66,20 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             }
             builder.addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
         }
-        return dispatchGesture(builder.build(), null, null)
+        return dispatch(builder.build())
     }
 
     private fun dispatch(path: Path, durationMs: Long): Boolean {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
             .build()
-        return dispatchGesture(gesture, null, null)
+        return dispatch(gesture)
     }
 
     private fun toScreenPoint(x: Double, y: Double): Pair<Float, Float> {
         val metrics = currentDisplayMetrics()
-        val px = (x.coerceIn(0.0, 1.0) * metrics.widthPixels).roundToInt()
-        val py = (y.coerceIn(0.0, 1.0) * metrics.heightPixels).roundToInt()
+        val px = (x.coerceIn(0.0, 1.0) * (metrics.widthPixels - 1)).roundToInt()
+        val py = (y.coerceIn(0.0, 1.0) * (metrics.heightPixels - 1)).roundToInt()
         return px.toFloat() to py.toFloat()
     }
 
@@ -94,59 +97,92 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         return metrics
     }
 
+    // dispatchGesture cancels any gesture still in progress, even from this service.
+    private class Command(
+        val run: RemoteControlAccessibilityService.() -> Boolean,
+        val callback: (Boolean) -> Unit,
+        val session: String = Lead.id,
+        val queuedAt: Long = android.os.SystemClock.uptimeMillis(),
+    )
+
+    private val pending = ArrayDeque<Command>()
+    private var active: Command? = null
+    private val timeout = Runnable { active?.let { finish(it, false) } }
+
+    private fun enqueue(command: Command) {
+        if (pending.size >= 4) return command.callback(false)
+        pending.addLast(command)
+        runNext()
+    }
+
+    private fun runNext() {
+        if (active != null) return
+        val command = pending.removeFirstOrNull() ?: return
+        active = command
+        val valid = instance === this && Lead.allowed && !Lead.inApp && !Lead.reconnecting &&
+            command.session == Lead.id && android.os.SystemClock.uptimeMillis() - command.queuedAt < 600
+        if (!valid || !runCatching { command.run(this) }.getOrDefault(false)) finish(command, false)
+    }
+
+    private fun finish(command: Command, ok: Boolean) {
+        if (active !== command) return
+        mainHandler.removeCallbacks(timeout)
+        active = null
+        command.callback(ok)
+        runNext()
+    }
+
+    private fun dispatch(gesture: GestureDescription): Boolean {
+        val command = active ?: return false
+        val listener = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription) = finish(command, true)
+            override fun onCancelled(gestureDescription: GestureDescription) = finish(command, false)
+        }
+        if (!dispatchGesture(gesture, listener, mainHandler)) return false
+        mainHandler.postDelayed(timeout, 2200)
+        return true
+    }
+
+    private fun global(action: Int): Boolean {
+        val ok = performGlobalAction(action)
+        finish(active!!, ok)
+        return true
+    }
+
     companion object {
         private var instance by mutableStateOf<RemoteControlAccessibilityService?>(null)
         private val mainHandler = Handler(Looper.getMainLooper())
 
         fun isRunning(): Boolean = instance != null
 
-        fun perform(action: String, payload: Map<String, Double> = emptyMap(), durationMs: Long = 120L, callback: (Boolean) -> Unit) {
-            val current = Lead.id
-            mainHandler.post {
-                if (current != Lead.id || Lead.reconnecting || !Lead.allowed || Lead.inApp) return@post callback(false)
-                val service = instance
-                if (service == null) {
-                    callback(false)
-                    return@post
-                }
-                val ok = when (action) {
-                    "back" -> service.performGlobalAction(GLOBAL_ACTION_BACK)
-                    "home" -> service.performGlobalAction(GLOBAL_ACTION_HOME)
-                    "recents" -> service.performGlobalAction(GLOBAL_ACTION_RECENTS)
-                    "tap" -> service.tapNormalized(
-                        payload["x"] ?: return@post callback(false),
-                        payload["y"] ?: return@post callback(false),
-                        durationMs,
+        fun clearPending() {
+            val queue = instance?.pending ?: return
+            while (queue.isNotEmpty()) queue.removeFirst().callback(false)
+        }
+
+        fun perform(action: String, payload: Map<String, Double>, durationMs: Long, callback: (Boolean) -> Unit) {
+            val service = instance ?: return callback(false)
+            service.enqueue(Command({
+                when (action) {
+                    "back" -> global(GLOBAL_ACTION_BACK)
+                    "home" -> global(GLOBAL_ACTION_HOME)
+                    "recents" -> global(GLOBAL_ACTION_RECENTS)
+                    "tap", "longPress" -> tapNormalized(
+                        payload.getValue("x"), payload.getValue("y"),
+                        if (action == "longPress") durationMs.coerceAtLeast(550L) else durationMs,
                     )
-                    "longPress" -> service.tapNormalized(
-                        payload["x"] ?: return@post callback(false),
-                        payload["y"] ?: return@post callback(false),
-                        durationMs.coerceAtLeast(550L),
-                    )
-                    "swipe" -> service.swipeNormalized(
-                        payload["startX"] ?: return@post callback(false),
-                        payload["startY"] ?: return@post callback(false),
-                        payload["endX"] ?: return@post callback(false),
-                        payload["endY"] ?: return@post callback(false),
-                        durationMs,
+                    "swipe" -> swipeNormalized(
+                        payload.getValue("startX"), payload.getValue("startY"),
+                        payload.getValue("endX"), payload.getValue("endY"), durationMs,
                     )
                     else -> false
                 }
-                callback(ok)
-            }
+            }, callback))
         }
 
         fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, callback: (Boolean) -> Unit) {
-            val current = Lead.id
-            mainHandler.post {
-                if (current != Lead.id || Lead.reconnecting || !Lead.allowed || Lead.inApp) return@post callback(false)
-                val service = instance
-                if (service == null) {
-                    callback(false)
-                    return@post
-                }
-                callback(service.multiSwipeNormalized(strokes, durationMs))
-            }
+            val service = instance ?: return callback(false)
+            service.enqueue(Command({ multiSwipeNormalized(strokes, durationMs) }, callback))
         }
     }
 

@@ -38,20 +38,21 @@ type Service struct {
 }
 
 type session struct {
-	id      string
-	conn    *websocket.Conn
-	active  bool
-	resume  string
-	timer   *time.Timer
-	until   time.Time
-	out     chan []byte
-	media   bool
-	ticket  string
-	expires time.Time
-	video   *websocket.Conn
-	frames  chan []byte
-	ctx     context.Context
-	cancel  context.CancelFunc
+	id        string
+	conn      *websocket.Conn
+	active    bool
+	resume    string
+	timer     *time.Timer
+	until     time.Time
+	out       chan []byte
+	media     context.Context
+	stopMedia context.CancelFunc
+	ticket    string
+	expires   time.Time
+	video     *websocket.Conn
+	frames    chan []byte
+	ctx       context.Context
+	cancel    context.CancelFunc
 }
 
 func secret() string {
@@ -247,7 +248,10 @@ func (s *Service) signal(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		switch m.Type {
-		case "answer", "candidate", "quality-mode", "control-permission-request", "control", "keyframe", "jpeg":
+		case "answer", "candidate", "quality-mode", "control-permission-request", "control", "keyframe", "jpeg", "relay-only":
+			s.cb.Event("signal", p.id, string(data))
+		case "direct":
+			s.stopRelay(p)
 			s.cb.Event("signal", p.id, string(data))
 		case "relay":
 			s.startRelay(p)
@@ -323,9 +327,15 @@ func (s *Service) Approve(id string) bool {
 	return true
 }
 
+// IceServers supplies the same validated configuration to Android and the browser.
+func (s *Service) IceServers() string {
+	b, _ := json.Marshal([]any{map[string]any{"urls": s.cfg.Stun}})
+	return string(b)
+}
+
 func (s *Service) activate(p *session) {
 	p.active = true
-	b, _ := json.Marshal(map[string]any{"type": "config", "resume": p.resume, "iceServers": []any{map[string]any{"urls": s.cfg.Stun}}})
+	b, _ := json.Marshal(map[string]any{"type": "config", "resume": p.resume, "iceServers": json.RawMessage(s.IceServers())})
 	p.out <- b
 }
 func (s *Service) Reject(id string) {

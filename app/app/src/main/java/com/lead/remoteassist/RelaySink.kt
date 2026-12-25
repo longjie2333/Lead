@@ -12,6 +12,7 @@ import android.os.HandlerThread
 import android.view.Surface
 import org.webrtc.EglBase
 import org.webrtc.GlRectDrawer
+import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoFrame
 import org.webrtc.VideoFrameDrawer
 import org.webrtc.VideoSink
@@ -21,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Attach only during fallback. At most one retained texture crosses onto this thread. */
 internal class RelaySink(private val shared: EglBase.Context, private val bridge: mobile.Service,
-                         private val session: String) : VideoSink {
+                         private val session: String, private val capture: SurfaceTextureHelper) : VideoSink {
     private val thread = HandlerThread("LeadEncoder").apply { start() }
     private val worker = Handler(thread.looper)
     private val busy = AtomicBoolean()
@@ -39,11 +40,13 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
     private var target = 2_000_000
     private var rate = target
     private var successes = 0
+    private var retryKey = true
     @Volatile private var jpeg = false
     @Volatile private var closed = false
     @Volatile private var fps = 24
     @Volatile private var limit = 24
     @Volatile private var lastNs = 0L
+    private val refresh = Runnable { if (!closed && session == Lead.id) capture.forceFrame() }
 
     fun profile(frames: Int, bitrate: Int) = worker.post {
         limit = frames
@@ -52,13 +55,14 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         rate = bitrate
         releaseCodec()
     }
-    fun requestKey() = worker.post { lastNs = 0L; sync() }
+    fun requestKey() = worker.post { lastNs = 0L; retryKey = true; sync(); refresh.run() }
     fun useJpeg() = worker.post { fallback() }
     private fun fallback() {
         jpeg = true
         lastNs = 0L
         fps = 8
         releaseCodec()
+        refresh.run()
         Lead.main.post { if (!closed && Lead.id == session) Lead.transport = "JPEG 中继" }
     }
     private fun sync() {
@@ -67,7 +71,14 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
     }
     override fun onFrame(frame: VideoFrame) {
         val now = System.nanoTime()
-        if (closed || (lastNs != 0L && now - lastNs < 1_000_000_000L / fps) || !busy.compareAndSet(false,true)) return
+        if (closed) return
+        val remaining = if (lastNs == 0L) 0L else 1_000_000_000L / fps - (now - lastNs)
+        worker.removeCallbacks(refresh)
+        if (remaining > 0 || !busy.compareAndSet(false,true)) {
+            // A static screen may never produce another frame after this update.
+            worker.postDelayed(refresh, maxOf(1L, remaining / 1_000_000L + 1))
+            return
+        }
         lastNs = now
         frame.retain()
         if (!worker.post {
@@ -142,7 +153,17 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
                 encoder.getOutputBuffer(index)!!.get(data)
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { headers = data; continue }
                 if (syncing && !key) continue
-                if (send(1,key,info.presentationTimeUs,width,height,if (key) headers + data else data)) syncing = false else sync()
+                if (send(1,key,info.presentationTimeUs,width,height,if (key) headers + data else data)) {
+                    syncing = false
+                    retryKey = true
+                } else {
+                    sync()
+                    if (retryKey) {
+                        retryKey = false
+                        worker.removeCallbacks(refresh)
+                        worker.postDelayed(refresh, 1000L / fps)
+                    }
+                }
             } finally { encoder.releaseOutputBuffer(index,false) }
         }
     }

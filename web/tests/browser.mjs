@@ -20,7 +20,7 @@ const frame = (jpeg) => {
   return packet
 }
 try {
-  for (const mode of ["p2p","h264","jpeg"]) {
+  for (const mode of ["p2p","upgrade","h264","jpeg"]) {
     const jpeg = mode === "jpeg"
     const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true})
     const errors = []
@@ -31,15 +31,19 @@ try {
       const file = new URL('../../core/public'+(path==='/'?'/index.html':path),import.meta.url)
       return route.fulfill({body:readFileSync(file),contentType:path.endsWith('.js')?'text/javascript':path.endsWith('.css')?'text/css':'text/html'})
     })
-    if (mode === 'p2p') {
-      let linked, controls = []
+    if (mode === 'p2p' || mode === 'upgrade') {
+      let linked, controls = [], upgraded = false, offer
+      if (mode === 'upgrade') {
+        const preview = frame(false)
+        await page.routeWebSocket('wss://media.lead.example.com/video', ws => ws.onMessage(() => ws.send(preview)))
+      }
       await page.routeWebSocket('wss://lead.example.com/ws', ws => {
         linked = ws
         ws.onMessage(async raw => {
           const m = JSON.parse(raw)
           if (m.token) {
             ws.send(JSON.stringify({type:'config',iceServers:[]}))
-            const offer = await page.evaluate(async () => {
+            offer = await page.evaluate(async () => {
               const pc = window.sender = new RTCPeerConnection({iceServers:[]})
               const canvas = document.createElement('canvas')
               canvas.width=320; canvas.height=160
@@ -53,22 +57,40 @@ try {
               if (pc.iceGatheringState!=='complete') await new Promise(resolve => pc.onicegatheringstatechange = () => { if (pc.iceGatheringState==='complete') resolve() })
               return pc.localDescription.toJSON()
             })
-            ws.send(JSON.stringify(offer))
+            ws.send(JSON.stringify({type:'candidate', candidate:'invalid', sdpMid:'0', sdpMLineIndex:0}))
+            if (mode === 'p2p') ws.send(JSON.stringify(offer))
           } else if (m.type==='answer') await page.evaluate(answer => sender.setRemoteDescription(answer),m)
           else if (m.type==='control') controls.push(m.action)
+          else if (m.type==='direct') upgraded = true
+          else if (m.type==='relay' && mode === 'upgrade') {
+            ws.send(JSON.stringify({type:'relay-ready',ticket:'preview',url:'wss://media.lead.example.com/video'}))
+          }
           else if (m.type==='relay') errors.push('unexpected relay')
         })
       })
       await page.goto(origin+'/#/r/'+'a'.repeat(43))
+      if (mode === 'upgrade') {
+        await page.waitForFunction(() => document.querySelector('canvas')?.getContext('2d').getImageData(50,50,1,1).data[0]>180, null,{timeout:10000})
+        linked.send(JSON.stringify(offer))
+        await page.locator('canvas').waitFor({state:'hidden',timeout:10000})
+      }
       await page.waitForFunction(() => document.querySelector('video')?.videoWidth>0 && window.channel?.readyState==='open',null,{timeout:12000})
+      assert.equal(upgraded, mode === 'upgrade')
       await page.locator('[title="主页"]').click()
       assert.deepEqual(await page.evaluate(() => commands),[])
       assert.deepEqual(controls,[])
       linked.send(JSON.stringify({type:'control-permission-status',enabled:true}))
       await page.locator('[title="主页"]').click()
       await page.waitForFunction(() => commands.includes('home'),null,{timeout:3000})
+      if (mode === 'upgrade') {
+        await page.locator('[title="连接监控"]').click()
+        await page.getByText('操作未确认').waitFor({timeout:4000})
+        await page.locator('[title="返回"]').click()
+        assert.deepEqual(controls,['back'])
+        assert.deepEqual(await page.evaluate(() => commands),['home'])
+      }
       assert.deepEqual(errors,[])
-      console.log('WebRTC + authorized DataChannel passed')
+      console.log(mode === 'upgrade' ? 'WSS preview, late WebRTC upgrade and ACK timeout passed' : 'WebRTC + authorized DataChannel passed')
       await page.close()
       continue
     }

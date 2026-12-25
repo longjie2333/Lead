@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,8 +64,17 @@ func parse(raw string) (config, error) {
 	default:
 		return c, bad
 	}
-	if len(c.Stun) == 0 {
-		c.Stun = []string{"stun:stun.cloudflare.com:3478"}
+	// Upgrade the two previously shipped templates in memory, preserving custom lists.
+	const cloudflare = "stun:stun.cloudflare.com:3478"
+	const google = "stun:stun.l.google.com:19302"
+	if len(c.Stun) == 0 || slices.Equal(c.Stun, []string{cloudflare}) || slices.Equal(c.Stun, []string{cloudflare, google}) {
+		c.Stun = []string{
+			"stun:stun.hitv.com:3478",
+			"stun:stun.miwifi.com:3478",
+			"stun:stun.chat.bilibili.com:3478",
+			cloudflare,
+			google,
+		}
 	}
 	for _, s := range c.Stun {
 		if !strings.HasPrefix(s, "stun:") || len(s) <= 5 || strings.ContainsAny(s, " @/?#") {

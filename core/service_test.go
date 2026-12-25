@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"github.com/gorilla/websocket"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 type event struct{ kind, id string }
@@ -50,6 +53,41 @@ func TestRejectEmptyRoute(t *testing.T) {
 		t.Fatal("empty configuration accepted")
 	}
 }
+
+func TestStunDefaults(t *testing.T) {
+	data, err := os.ReadFile("../deploy/lead.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Password = secret()
+	want := cfg.Stun
+	domestic := []string{"stun:stun.hitv.com:3478", "stun:stun.miwifi.com:3478", "stun:stun.chat.bilibili.com:3478"}
+	if len(want) != 5 || !slices.Equal(want[:3], domestic) {
+		t.Fatalf("unexpected STUN template: %v", want)
+	}
+	custom := []string{"stun:private.example.com:3478", "stun:stun.cloudflare.com:3478"}
+	for _, tc := range []struct{ input, expected []string }{
+		{nil, want},
+		{[]string{"stun:stun.cloudflare.com:3478"}, want},
+		{[]string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}, want},
+		{custom, custom},
+	} {
+		cfg.Stun = tc.input
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := parse(string(raw))
+		if err != nil || !slices.Equal(parsed.Stun, tc.expected) {
+			t.Fatalf("input %v: got %v, %v", tc.input, parsed.Stun, err)
+		}
+	}
+}
+
 func TestConfigPassword(t *testing.T) {
 	b, err := os.ReadFile("../deploy/lead.example.json")
 	if err != nil {
@@ -168,6 +206,24 @@ func expect(t *testing.T, c *websocket.Conn, kind string) map[string]any {
 	return m
 }
 
+func TestRelayResync(t *testing.T) {
+	s, _ := fixture(t)
+	frames := make(chan []byte, 2)
+	s.current = &session{id: "viewer", active: true, ctx: s.ctx, frames: frames}
+	defer func() { s.current = nil }()
+	for _, kind := range []byte{1, 2} {
+		for range cap(frames) {
+			frames <- []byte{1, 0}
+		}
+		if s.PushVideoFrame("viewer", []byte{1, 0}) {
+			t.Fatal("accepted delta from a broken prediction chain")
+		}
+		if !s.PushVideoFrame("viewer", []byte{kind, 1}) || len(frames) != 1 || (<-frames)[0] != kind {
+			t.Fatal("queued video did not resync")
+		}
+	}
+}
+
 // Optional local integration test using deploy/gost.example.yaml on loopback ports.
 func TestGOST(t *testing.T) {
 	path := os.Getenv("LEAD_TEST_CERT")
@@ -265,6 +321,20 @@ func TestGOST(t *testing.T) {
 	if _, data, err := video.ReadMessage(); err != nil || string(data) != "new" {
 		t.Fatal("video did not resume", err)
 	}
+	main.WriteJSON(map[string]string{"type": "direct"})
+	es.wait(t, "signal")
+	if s.PushVideoFrame(newID, []byte("stale")) {
+		t.Fatal("media still active after direct upgrade")
+	}
+	if _, _, e := video.ReadMessage(); e == nil || strings.Contains(e.Error(), "timeout") {
+		t.Fatal("direct upgrade did not close video")
+	}
+	main.WriteJSON(map[string]string{"type": "relay-only"})
+	es.wait(t, "signal")
+	main.WriteJSON(map[string]string{"type": "relay"})
+	fallback := expect(t, main, "relay-ready")
+	video = open(fallback["url"].(string), fallback["ticket"].(string), "")
+	es.wait(t, "media")
 	s.Stop()
 	if s.PushVideoFrame(newID, []byte("after-stop")) {
 		t.Fatal("stale frame accepted")

@@ -13,7 +13,7 @@ import (
 func (s *Service) startRelay(p *session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if p.media {
+	if p.media != nil {
 		// GOST can retain a half-open TCP stream after the browser has lost it.
 		// Only the authenticated main session can replace its own video channel.
 		if p.video != nil {
@@ -21,31 +21,47 @@ func (s *Service) startRelay(p *session) {
 			p.video = nil
 			p.frames = nil
 		}
-		go s.issue(p)
+		go s.issue(p, p.media)
 		return
 	}
-	p.media = true
+	ctx, cancel := context.WithCancel(p.ctx)
+	p.media, p.stopMedia = ctx, cancel
 	go func() {
-		ln, e := remote(p.ctx, s.cfg, s.cfg.MediaID)
+		defer cancel()
+		ln, e := remote(ctx, s.cfg, s.cfg.MediaID)
 		if e == nil {
-			srv := httpServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.stream(p, w, r) }))
-			done := context.AfterFunc(p.ctx, func() { srv.Close(); ln.Close() })
-			s.issue(p)
+			srv := httpServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.stream(p, ctx, w, r) }))
+			done := context.AfterFunc(ctx, func() { srv.Close(); ln.Close() })
+			s.issue(p, ctx)
 			srv.Serve(ln)
 			done()
 			srv.Close()
 		}
-		if p.ctx.Err() == nil {
-			s.mu.Lock()
-			p.media = false
-			s.mu.Unlock()
+		s.mu.Lock()
+		failed := p.media == ctx && ctx.Err() == nil
+		if failed {
+			p.media, p.stopMedia = nil, nil
+		}
+		s.mu.Unlock()
+		if failed {
 			s.SendSignal(p.id, `{"type":"relay-error"}`)
 		}
 	}()
 }
-func (s *Service) issue(p *session) {
+func (s *Service) stopRelay(p *session) {
 	s.mu.Lock()
-	if p.ctx.Err() != nil || s.current != p {
+	defer s.mu.Unlock()
+	if p.stopMedia != nil {
+		p.stopMedia()
+		p.media, p.stopMedia = nil, nil
+	}
+	p.ticket = ""
+	p.video, p.frames = nil, nil
+}
+
+func (s *Service) issue(p *session, ctx context.Context) {
+	s.mu.Lock()
+	if ctx.Err() != nil || p.media != ctx || s.current != p {
 		s.mu.Unlock()
 		return
 	}
@@ -55,7 +71,7 @@ func (s *Service) issue(p *session) {
 	s.mu.Unlock()
 	s.SendSignal(p.id, string(b))
 }
-func (s *Service) stream(p *session, w http.ResponseWriter, r *http.Request) {
+func (s *Service) stream(p *session, ctx context.Context, w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/video" || "https://"+r.Host != s.cfg.MediaOrigin {
 		http.NotFound(w, r)
 		return
@@ -66,7 +82,7 @@ func (s *Service) stream(p *session, w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 	s.mu.Lock()
-	if s.current != p || p.ctx.Err() != nil || p.video != nil || time.Now().After(p.expires) || p.ticket == "" || subtle.ConstantTimeCompare([]byte(auth.Token), []byte(p.ticket)) != 1 {
+	if s.current != p || p.media != ctx || ctx.Err() != nil || p.video != nil || time.Now().After(p.expires) || p.ticket == "" || subtle.ConstantTimeCompare([]byte(auth.Token), []byte(p.ticket)) != 1 {
 		s.mu.Unlock()
 		c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4004, "expired"), time.Now().Add(time.Second))
 		return
@@ -84,7 +100,7 @@ func (s *Service) stream(p *session, w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Unlock()
 	}()
-	done := context.AfterFunc(p.ctx, func() { c.Close() })
+	done := context.AfterFunc(ctx, func() { c.Close() })
 	defer done()
 	c.SetReadDeadline(time.Now().Add(35 * time.Second))
 	c.SetPongHandler(func(string) error { return c.SetReadDeadline(time.Now().Add(35 * time.Second)) })
@@ -95,7 +111,7 @@ func (s *Service) stream(p *session, w http.ResponseWriter, r *http.Request) {
 	s.cb.Event("media", p.id, "")
 	for {
 		select {
-		case <-p.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-tick.C:
 			if c.WriteControl(websocket.PingMessage, nil, time.Now().Add(2*time.Second)) != nil {
@@ -117,14 +133,20 @@ func (s *Service) PushVideoFrame(id string, data []byte) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.current
-	if p == nil || p.id != id || !p.active || p.frames == nil || p.ctx.Err() != nil || len(p.frames) == cap(p.frames) {
+	if p == nil || p.id != id || !p.active || p.frames == nil || p.ctx.Err() != nil {
 		return false
 	}
-	if len(data) > 0 && data[0] == 2 && len(p.frames) > 0 {
-		select {
-		case <-p.frames:
-		default:
+	// A JPEG or a fresh keyframe is independently decodable. Discard stale
+	// queued frames on resync instead of repeatedly requesting more keyframes.
+	if len(data) > 1 && (data[0] == 2 || (data[0] == 1 && data[1] == 1)) {
+		for len(p.frames) > 0 {
+			select {
+			case <-p.frames:
+			default:
+			}
 		}
+	} else if len(p.frames) == cap(p.frames) {
+		return false
 	}
 	p.frames <- append([]byte(nil), data...)
 	return true

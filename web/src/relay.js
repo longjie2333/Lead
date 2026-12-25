@@ -19,7 +19,7 @@ async function bitmap(blob) {
 }
 
 export function mediaReceiver(canvas, signal, rendered) {
-  let socket, decoder, size, timer, retry, jpegBusy = false, jpegOnly = false, generation = 0
+  let socket, decoder, size, timer, retry, jpegBusy = false, pendingJpeg, jpegOnly = false, generation = 0
   const context = canvas.getContext('2d', { alpha: false })
   function fallback() {
     if (jpegOnly) return
@@ -43,13 +43,18 @@ export function mediaReceiver(canvas, signal, rendered) {
   async function receive(buffer, epoch) {
     const f = unpack(buffer)
     if (f.jpeg) {
+      pendingJpeg = f
       if (jpegBusy) return
       jpegBusy = true
       try {
-        const img = await bitmap(new Blob([f.data], {type:'image/jpeg'}))
-        if (epoch === generation) paint(img, f.width, f.height, 'JPEG')
-        img.close?.()
-      } finally { jpegBusy = false }
+        while (pendingJpeg && epoch === generation) {
+          const latest = pendingJpeg
+          pendingJpeg = null
+          const img = await bitmap(new Blob([latest.data], {type:'image/jpeg'}))
+          try { if (epoch === generation) paint(img, latest.width, latest.height, 'JPEG') }
+          finally { img.close?.() }
+        }
+      } finally { if (epoch === generation) jpegBusy = false }
       return
     }
     if (jpegOnly) return
@@ -61,7 +66,7 @@ export function mediaReceiver(canvas, signal, rendered) {
         output(frame) {
           try { if (epoch === generation && !jpegOnly) paint(frame, frame.displayWidth, frame.displayHeight, 'H.264') }
           finally { frame.close() }
-        }, error: fallback,
+        }, error: () => { if (epoch === generation) fallback() },
       })
       decoder.configure({codec:'avc1.42E028', optimizeForLatency:true})
     }
@@ -74,6 +79,8 @@ export function mediaReceiver(canvas, signal, rendered) {
   }
   function close() {
     generation++
+    jpegBusy = jpegOnly = false
+    pendingJpeg = null
     clearTimeout(timer)
     clearTimeout(retry)
     if (socket) { socket.onclose = null; socket.close(); socket = null }
@@ -94,7 +101,9 @@ export function mediaReceiver(canvas, signal, rendered) {
       socket.send(JSON.stringify({token:ticket}))
       timer = setTimeout(fallback, 3000)
     }
-    socket.onmessage = event => { if (epoch === generation) receive(event.data, epoch).catch(fallback) }
+    socket.onmessage = event => {
+      if (epoch === generation) receive(event.data, epoch).catch(() => { if (epoch === generation) fallback() })
+    }
     socket.onclose = () => {
       if (epoch !== generation) return
       clearTimeout(timer)
