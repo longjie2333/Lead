@@ -145,6 +145,17 @@ class MainActivity : ComponentActivity() {
                     Lead.forceRelay = enabled
                     prefs.edit { putBoolean("relay", enabled) }
                 },
+                onBlockSelfControlChange = { enabled ->
+                    val config = Lead.config
+                    if (config != null && !Lead.importing) {
+                        runCatching { config.withBlockSelfControl(enabled).also { it.save(app) } }
+                            .onSuccess {
+                                Lead.config = it
+                                if (Lead.selfControlBlocked) RemoteControlAccessibilityService.clearPending()
+                            }
+                            .onFailure { Lead.status = "保存设置失败" }
+                    }
+                },
                 onReset = { config ->
                     Lead.stop()
                     runCatching { SettingsData(config.raw).also { it.save(app) } }
@@ -193,10 +204,14 @@ class MainActivity : ComponentActivity() {
         startActivity(Intent.createChooser(intent, null))
     }
 
+    override fun onStart() {
+        super.onStart()
+        Lead.inApp = true
+        if (Lead.selfControlBlocked) RemoteControlAccessibilityService.clearPending()
+    }
+
     override fun onResume() {
         super.onResume()
-        Lead.inApp = true
-        RemoteControlAccessibilityService.clearPending()
         if (Lead.enablingForRequest && !accessibilityEnabled()) Lead.enablingForRequest = false
         if (Lead.allowed && !RemoteControlAccessibilityService.isRunning()) Lead.control(false)
     }

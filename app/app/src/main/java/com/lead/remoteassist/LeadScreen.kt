@@ -74,6 +74,7 @@ internal fun LeadScreen(
     onShare: (String) -> Unit,
     onQualityChange: (String) -> Unit,
     onRelayChange: (Boolean) -> Unit,
+    onBlockSelfControlChange: (Boolean) -> Unit,
     onReset: (SettingsData) -> Unit,
 ) {
     val config = Lead.config
@@ -118,7 +119,10 @@ internal fun LeadScreen(
                 BoxWithConstraints(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
                     val content = Modifier.widthIn(max = 520.dp).fillMaxSize().padding(horizontal = 16.dp)
                     if (inSettings) {
-                        SettingsPage(content, config, onQualityChange, onRelayChange, onImport, onReset = { reset = true })
+                        SettingsPage(
+                            content, config, onQualityChange, onRelayChange, onBlockSelfControlChange, onImport,
+                            onReset = { reset = true },
+                        )
                     } else {
                         val compact = maxHeight < 520.dp || LocalDensity.current.fontScale > 1.3f
                         val gap = if (compact) 16.dp else 36.dp
@@ -232,11 +236,13 @@ private fun SessionIcon(stage: Stage) {
 @Composable
 private fun SessionStatus(configured: Boolean, stage: Stage) {
     val colors = MiuixTheme.colorScheme
+    val protectLead = Lead.config?.blockSelfControl == true
     val title = when {
         !configured -> "远程协助"
         stage == Stage.IDLE -> "准备就绪"
         Lead.reconnecting -> "等待对方重连"
         stage == Stage.SHARING && Lead.asking -> "对方申请控制"
+        stage == Stage.SHARING && Lead.allowed && protectLead -> "对方可控制其他应用"
         stage == Stage.SHARING && Lead.allowed -> "对方可控制屏幕"
         else -> stage.label
     }
@@ -246,8 +252,8 @@ private fun SessionStatus(configured: Boolean, stage: Stage) {
         stage == Stage.WAITING -> "请保持 Lead 在前台，等待对方打开链接"
         stage == Stage.REQUEST -> "允许后，对方将看到你的整个屏幕"
         Lead.reconnecting -> "15 分钟内未重连将自动结束协助"
-        stage == Stage.SHARING && Lead.asking -> "允许后，对方可在本次协助中操作其他应用"
-        stage == Stage.SHARING && Lead.allowed -> "切换到其他应用后，对方即可操作"
+        stage == Stage.SHARING && Lead.asking && protectLead -> "允许后，对方可在本次协助中操作其他应用"
+        stage == Stage.SHARING && Lead.asking -> "允许后，对方可在本次协助中操作 Lead 和其他应用"
         else -> null
     }
     Column(
@@ -328,6 +334,7 @@ private fun SettingsPage(
     config: SettingsData,
     onQualityChange: (String) -> Unit,
     onRelayChange: (Boolean) -> Unit,
+    onBlockSelfControlChange: (Boolean) -> Unit,
     onImport: () -> Unit,
     onReset: () -> Unit,
 ) {
@@ -354,6 +361,13 @@ private fun SettingsPage(
             )
             HorizontalDivider(divider)
             SuperSwitch(title = "仅使用中继", checked = Lead.forceRelay, onCheckedChange = onRelayChange, enabled = idle)
+            HorizontalDivider(divider)
+            SuperSwitch(
+                title = "禁止远程操作 Lead",
+                checked = config.blockSelfControl,
+                onCheckedChange = onBlockSelfControlChange,
+                enabled = !Lead.importing,
+            )
         }
         Card(Modifier.fillMaxWidth()) {
             SuperArrow(

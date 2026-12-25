@@ -1,7 +1,8 @@
 #requires -Version 7.3
 param(
     [Parameter(Mandatory)][string]$Domain,
-    [string]$OutputDirectory = (Join-Path $HOME 'Lead-Private')
+    [string]$OutputDirectory = (Join-Path $HOME 'Lead-Private'),
+    [switch]$BlockSelfControl
 )
 $ErrorActionPreference = 'Stop'
 $Domain = $Domain.Trim().ToLowerInvariant()
@@ -21,6 +22,7 @@ $yaml = $yaml.Replace($config.mediaID, ($config.mediaID = [guid]::NewGuid().ToSt
 $password = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 $yaml = $yaml.Replace($config.password,$password).Replace('media.lead.example.com',"lead-media.$Domain").Replace('lead.example.com',"lead.$Domain")
 $config.password = $password
+$config.blockSelfControl = $BlockSelfControl.IsPresent
 $config.origin = "https://lead.$Domain"
 $config.mediaOrigin = "https://lead-media.$Domain"
 $config.serverName = "lead-tunnel.$Domain"

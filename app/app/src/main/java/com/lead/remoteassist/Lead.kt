@@ -22,6 +22,12 @@ import javax.crypto.spec.GCMParameterSpec
 internal data class SettingsData(val raw: String, val invite: String = token()) {
     private val json = JSONObject(raw)
     val link = json.getString("origin") + "/#/r/" + invite
+    val blockSelfControl = (json.opt("blockSelfControl") ?: false) as Boolean
+
+    fun withBlockSelfControl(enabled: Boolean): SettingsData {
+        return copy(raw = JSONObject(raw).put("blockSelfControl", enabled).toString())
+    }
+
     companion object {
         private const val ALIAS = "lead-invite-v1"
         private fun token() = Base64.encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) },
@@ -61,6 +67,8 @@ internal enum class Stage(val label: String) {
 internal object Lead {
     val main = Handler(Looper.getMainLooper())
     var config by mutableStateOf<SettingsData?>(null)
+    var inApp = false
+    val selfControlBlocked: Boolean get() = inApp && config?.blockSelfControl == true
     var stage by mutableStateOf(Stage.IDLE)
     var allowed by mutableStateOf(false)
     var asking by mutableStateOf(false)
@@ -68,7 +76,6 @@ internal object Lead {
     var reconnecting by mutableStateOf(false)
     var transport by mutableStateOf("")
     var status by mutableStateOf("")
-    var inApp = false
     var quality by mutableStateOf("balanced")
     var forceRelay by mutableStateOf(false)
     var importing by mutableStateOf(false)

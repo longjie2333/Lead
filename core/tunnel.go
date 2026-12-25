@@ -27,6 +27,7 @@ type config struct {
 	Version                                                                                   int
 	Origin, MediaOrigin, Server, ServerName, Username, Password, TunnelID, MediaID, Transport string
 	Stun                                                                                      []string
+	BlockSelfControl                                                                          bool
 }
 
 func parse(raw string) (config, error) {

@@ -119,7 +119,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         if (active != null) return
         val command = pending.removeFirstOrNull() ?: return
         active = command
-        val valid = instance === this && Lead.allowed && !Lead.inApp && !Lead.reconnecting &&
+        val valid = instance === this && Lead.allowed && !Lead.selfControlBlocked && !Lead.reconnecting &&
             command.session == Lead.id && android.os.SystemClock.uptimeMillis() - command.queuedAt < 600
         if (!valid || !runCatching { command.run(this) }.getOrDefault(false)) finish(command, false)
     }

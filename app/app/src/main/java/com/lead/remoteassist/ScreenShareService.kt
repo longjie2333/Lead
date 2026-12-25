@@ -252,7 +252,7 @@ class ScreenShareService : Service() {
         fun done(ok: Boolean) {
             sendControlAck(viewerId, requestId, action, ok, fromDataChannel)
         }
-        if (Lead.inApp || !Lead.allowed || !RemoteControlAccessibilityService.isRunning()) return done(false)
+        if (Lead.selfControlBlocked || !Lead.allowed || !RemoteControlAccessibilityService.isRunning()) return done(false)
         if (action == "pointer") return
         if (action == "multiSwipe") {
             val pointers = data.optJSONArray("pointers") ?: JSONArray()
@@ -289,7 +289,7 @@ class ScreenShareService : Service() {
         val message = when {
             ok -> "ok"
             !Lead.allowed -> "控制未授权"
-            Lead.inApp -> "请先在手机上离开 Lead"
+            Lead.selfControlBlocked -> "手机已禁止远程操作 Lead"
             !RemoteControlAccessibilityService.isRunning() -> "无障碍服务未开启"
             else -> "操作被取消或未执行"
         }

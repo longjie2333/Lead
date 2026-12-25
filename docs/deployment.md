@@ -14,6 +14,12 @@
 
 也可以手动复制 [GOST 模板](../deploy/gost.example.yaml) 和 [手机模板](../deploy/lead.example.json) 到项目外的私有目录。同步替换两份配置中的示例域名、两个 UUID 和专用密码。密码按 UTF-8 编码须为 **16–255 字节**，建议使用 32 个随机 ASCII 字符。手机在连接前会拒绝长度不符的密码和模板占位密码。
 
+## 分发时预设 Lead 的控制权限
+
+生成配置时加上 `-BlockSelfControl`，或在手机端 `lead.json` 的顶层设置 `"blockSelfControl": true`。导入后，Lead 在前台时对方只能查看，手机切到其他应用后可继续远程操作。省略该字段或设为 `false` 时，授权后也可直接操作 Lead。
+
+手机可在「设置 → 禁止远程操作 Lead」中随时更改，立即生效并保留邀请链接。重新导入时使用新文件的设置。
+
 ## Cloudflare DNS 和证书
 
 以下域名与生成脚本一致，均指向 GOST 服务器的公网地址。
