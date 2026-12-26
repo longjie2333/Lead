@@ -1,7 +1,123 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-* { box-sizing: border-box; }
-body { margin: 0; background: #050608; color: #f7f9fc; font-family: system-ui,sans-serif; overscroll-behavior: none; }
-#app { height: 100vh; height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
-button { -webkit-tap-highlight-color: transparent; }
+
+@layer base {
+  /* Miuix 0.8.8 lightColorScheme / darkColorScheme, ThemeController.System */
+  :root {
+    color-scheme: light dark;
+    --primary: 52 130 255;
+    --primary-container: #5d9bff;
+    --surface: #f7f7f7;
+    --on-surface: #000;
+    --surface-container: #fff;
+    --summary: rgb(0 0 0 / 60%);
+    --divider: #e0e0e0;
+    --pressed: #f0f0f0;
+    --selected: #eaf2ff;
+    --error: #e94634;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --primary: 39 122 247;
+      --primary-container: #338fe4;
+      --surface: #000;
+      --on-surface: #f2f2f2;
+      --surface-container: #242424;
+      --summary: rgb(255 255 255 / 50%);
+      --divider: #393939;
+      --pressed: #434343;
+      --selected: #2b3b54;
+      --error: #f12522;
+    }
+  }
+
+  body {
+    @apply overscroll-none bg-surface text-on-surface;
+    font-family: MiSans, system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  }
+
+  #app {
+    height: 100vh;
+    height: 100dvh;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+
+  button {
+    @apply touch-manipulation select-none;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 150ms, transform 150ms, opacity 150ms;
+  }
+
+  button:focus-visible {
+    outline: 2px solid rgb(var(--primary));
+    outline-offset: -2px;
+  }
+
+  button:enabled:active {
+    transform: scale(0.96);
+  }
+}
+
+@layer components {
+  .text-button {
+    @apply flex min-h-[50px] w-full items-center justify-center gap-[8px] rounded-2xl bg-primary px-[16px] py-[13px] text-main font-medium text-white;
+  }
+
+  .text-button:disabled {
+    @apply bg-selected text-primary;
+  }
+
+  .icon-button {
+    @apply inline-flex size-[48px] shrink-0 items-center justify-center rounded-full;
+  }
+
+  .icon-button[aria-expanded='true'] {
+    @apply bg-selected text-primary;
+  }
+
+  @media (hover: hover) {
+    .icon-button:enabled:hover, .list-row:hover {
+      @apply bg-pressed;
+    }
+    .text-button:enabled:hover {
+      @apply opacity-90;
+    }
+  }
+
+  .icon-button:enabled:active, .list-row:active {
+    @apply bg-pressed;
+  }
+
+  .text-button:enabled:active {
+    @apply opacity-80;
+  }
+
+  .popup {
+    @apply overflow-auto overscroll-contain rounded-2xl bg-card shadow-popup;
+    transform-origin: bottom center;
+    animation: appear 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  @keyframes appear {
+    from { opacity: 0; transform: scale(0.95); }
+  }
+}
+
+@media (max-height: 575px), (max-height: 36rem) {
+  .session-icon { display: none; }
+  .session-content { gap: 16px; }
+}
+
+@media (max-width: 305px) {
+  nav .icon-button { width: 44px; }
+  nav .divider { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

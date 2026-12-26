@@ -1,5 +1,5 @@
-import { createApp } from 'vue'
-import RemoteViewer from './components/RemoteViewer.vue'
+import { createRoot } from 'react-dom/client'
+import RemoteViewer from './components/RemoteViewer.jsx'
 import './assets/main.css'
 
 if ('serviceWorker' in navigator) {
@@ -7,4 +7,4 @@ if ('serviceWorker' in navigator) {
     if (reg?.active?.scriptURL.endsWith('/lead-sw.js')) return reg.unregister()
   }).catch(() => {})
 }
-createApp(RemoteViewer).mount('#app')
+createRoot(document.getElementById('app')).render(<RemoteViewer />)

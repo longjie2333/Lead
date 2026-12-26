@@ -20,7 +20,7 @@ const frame = (jpeg) => {
   return packet
 }
 try {
-  for (const mode of ["p2p","upgrade","h264","jpeg","expiry"]) {
+  for (const mode of ["invitation","p2p","upgrade","h264","jpeg","expiry"]) {
     const jpeg = mode === "jpeg"
     const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true})
     const errors = []
@@ -31,8 +31,36 @@ try {
       const file = new URL('../../core/public'+(path==='/'?'/index.html':path),import.meta.url)
       return route.fulfill({body:readFileSync(file),contentType:path.endsWith('.js')?'text/javascript':path.endsWith('.css')?'text/css':'text/html'})
     })
+    if (mode === 'invitation') {
+      const tokens = []
+      await page.routeWebSocket('wss://lead.example.com/ws', ws => ws.onMessage(raw => {
+        tokens.push(JSON.parse(raw).token)
+        ws.send(JSON.stringify({type:'waiting'}))
+      }))
+      await page.setViewportSize({width: 740, height: 350})
+      await page.goto(origin)
+      const input = page.getByRole('textbox', {name: '邀请链接'})
+      const start = page.getByRole('button', {name: '开始连接'})
+      const bounds = await start.boundingBox()
+      assert(bounds.y >= 0 && bounds.y + bounds.height <= 350, 'connect button outside landscape viewport')
+      const fragment = '/#/r/' + 'a'.repeat(43)
+      await input.fill('https://other.example.com' + fragment)
+      await start.click()
+      await page.getByRole('alert').waitFor()
+      assert.deepEqual(tokens, [])
+      await input.fill(origin + fragment)
+      await input.press('Enter')
+      await page.getByText('等待手机确认').waitFor({timeout:3000})
+      assert.equal(page.url(), origin + fragment)
+      assert.deepEqual(tokens, ['a'.repeat(43)])
+      assert.deepEqual(errors, [])
+      console.log('Landscape invitation form and same-origin validation passed')
+      await page.close()
+      continue
+    }
     if (mode === 'p2p' || mode === 'upgrade') {
       let linked, controls = [], upgraded = false, offer
+      const settings = []
       if (mode === 'upgrade') {
         const preview = frame(false)
         await page.routeWebSocket('wss://media.lead.example.com/video', ws => ws.onMessage(() => ws.send(preview)))
@@ -61,6 +89,7 @@ try {
             if (mode === 'p2p') ws.send(JSON.stringify(offer))
           } else if (m.type==='answer') await page.evaluate(answer => sender.setRemoteDescription(answer),m)
           else if (m.type==='control') controls.push(m.action)
+          else if (m.type==='quality-mode' || m.type==='control-permission-request') settings.push(m)
           else if (m.type==='direct') upgraded = true
           else if (m.type==='relay' && mode === 'upgrade') {
             ws.send(JSON.stringify({type:'relay-ready',ticket:'preview',url:'wss://media.lead.example.com/video'}))
@@ -79,9 +108,22 @@ try {
       await page.locator('[title="主页"]').click()
       assert.deepEqual(await page.evaluate(() => commands),[])
       assert.deepEqual(controls,[])
+      if (mode === 'p2p') {
+        await page.getByRole('button',{name:'申请控制'}).click()
+        await page.getByText('等待手机授权').waitFor()
+        await page.getByText('均衡').click()
+        await page.getByText('高清').click()
+        await page.getByText('等待手机授权').waitFor()
+        assert.deepEqual(settings, [{type:'control-permission-request'}, {type:'quality-mode', mode:'quality'}])
+      }
       linked.send(JSON.stringify({type:'control-permission-status',enabled:true}))
+      await page.getByText('控制权限已开启').waitFor({timeout:3000})
+      // Dismissing settings over the video must consume the touch locally.
+      await page.touchscreen.tap(195,384)
+      await page.locator('[data-floating-panel="control"]').waitFor({state:'hidden'})
       await page.locator('[title="主页"]').click()
       await page.waitForFunction(() => commands.includes('home'),null,{timeout:3000})
+      assert.deepEqual(await page.evaluate(() => commands),['home'])
       if (mode === 'upgrade') {
         await page.locator('[title="连接监控"]').click()
         await page.getByText('操作未确认').waitFor({timeout:4000})
