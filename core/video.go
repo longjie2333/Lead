@@ -124,8 +124,51 @@ func (s *Service) stream(p *session, ctx context.Context, w http.ResponseWriter,
 			if c.WriteMessage(websocket.BinaryMessage, b) != nil {
 				return
 			}
+			p.recordVideoWrite(b)
 		}
 	}
+}
+
+type videoStats struct {
+	Written, Bytes        int64
+	KeyFrames, KeyBytes   int64
+	JpegFrames, JpegBytes int64
+	Replaced, Rejected    int64
+}
+
+func (p *session) recordVideoWrite(frame []byte) {
+	p.statsMu.Lock()
+	defer p.statsMu.Unlock()
+	size := int64(len(frame))
+	p.stats.Written++
+	p.stats.Bytes += size
+	if len(frame) < 2 {
+		return
+	}
+	switch {
+	case frame[0] == 1 && frame[1] == 1:
+		p.stats.KeyFrames++
+		p.stats.KeyBytes += size
+	case frame[0] == 2:
+		p.stats.JpegFrames++
+		p.stats.JpegBytes += size
+	}
+}
+
+// VideoStats reports completed WebSocket messages (including the Lead header)
+// and queue losses for this viewer, across media channel reconnects.
+func (s *Service) VideoStats(id string) string {
+	s.mu.Lock()
+	p := s.current
+	s.mu.Unlock()
+	if p == nil || p.id != id {
+		return "{}"
+	}
+	p.statsMu.Lock()
+	stats := p.stats
+	p.statsMu.Unlock()
+	b, _ := json.Marshal(stats)
+	return string(b)
 }
 
 // PushVideoFrame copies JNI-owned memory before returning. False requests encoder resync.
@@ -142,10 +185,16 @@ func (s *Service) PushVideoFrame(id string, data []byte) bool {
 		for len(p.frames) > 0 {
 			select {
 			case <-p.frames:
+				p.statsMu.Lock()
+				p.stats.Replaced++
+				p.statsMu.Unlock()
 			default:
 			}
 		}
 	} else if len(p.frames) == cap(p.frames) {
+		p.statsMu.Lock()
+		p.stats.Rejected++
+		p.statsMu.Unlock()
 		return false
 	}
 	p.frames <- append([]byte(nil), data...)

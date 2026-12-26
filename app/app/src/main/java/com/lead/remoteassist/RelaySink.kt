@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.view.Surface
 import org.webrtc.EglBase
 import org.webrtc.GlRectDrawer
@@ -19,6 +20,9 @@ import org.webrtc.VideoSink
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+internal const val VIDEO_STATS_TAG = "LeadVideo"
 
 /** Attach only during fallback. At most one retained texture crosses onto this thread. */
 internal class RelaySink(private val shared: EglBase.Context, private val bridge: mobile.Service,
@@ -46,7 +50,34 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
     @Volatile private var fps = 24
     @Volatile private var limit = 24
     @Volatile private var lastNs = 0L
-    private val refresh = Runnable { if (!closed && session == Lead.id) capture.forceFrame() }
+    // Only the skipped-frame counter is updated outside the encoder thread.
+    private val limited = AtomicLong()
+    private var submitted = 0L
+    private var encoded = 0L
+    private var keys = 0L
+    private var keyBytes = 0L
+    private var deltaBytes = 0L
+    private var jpegFrames = 0L
+    private var jpegBytes = 0L
+    private var syncRequests = 0L
+    private var syncSkipped = 0L
+    private var refreshes = 0L
+    private var pushFailed = 0L
+    private val refresh = Runnable {
+        if (!closed && session == Lead.id) {
+            refreshes++
+            capture.forceFrame()
+        }
+    }
+
+    fun logStats(sample: String) = worker.post {
+        if (!closed) {
+            Log.d(VIDEO_STATS_TAG, "$sample relay submitted=$submitted encoded=$encoded keys=$keys " +
+                "keyB=$keyBytes deltaB=$deltaBytes jpeg=$jpegFrames jpegB=$jpegBytes " +
+                "limited=${limited.get()} refresh=$refreshes syncRequests=$syncRequests " +
+                "syncSkipped=$syncSkipped pushFailed=$pushFailed")
+        }
+    }
 
     fun profile(frames: Int, bitrate: Int) = worker.post {
         limit = frames
@@ -66,6 +97,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         Lead.main.post { if (!closed && Lead.id == session) Lead.transport = "JPEG 中继" }
     }
     private fun sync() {
+        if (codec != null) syncRequests++
         syncing = true
         runCatching { codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0) }) }
     }
@@ -75,6 +107,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         val remaining = if (lastNs == 0L) 0L else 1_000_000_000L / fps - (now - lastNs)
         worker.removeCallbacks(refresh)
         if (remaining > 0 || !busy.compareAndSet(false,true)) {
+            limited.incrementAndGet()
             // A static screen may never produce another frame after this update.
             worker.postDelayed(refresh, maxOf(1L, remaining / 1_000_000L + 1))
             return
@@ -126,6 +159,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         drain()
         drawer!!.drawFrame(frame,gl!!,null,0,0,width,height)
         egl!!.swapBuffers(frame.timestampNs)
+        submitted++
         worker.removeCallbacks(poll)
         worker.postDelayed(poll,6)
     }
@@ -152,7 +186,17 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
                 val data = ByteArray(info.size)
                 encoder.getOutputBuffer(index)!!.get(data)
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { headers = data; continue }
-                if (syncing && !key) continue
+                encoded++
+                if (key) {
+                    keys++
+                    keyBytes += headers.size + data.size
+                } else {
+                    deltaBytes += data.size
+                    if (syncing) {
+                        syncSkipped++
+                        continue
+                    }
+                }
                 if (send(1,key,info.presentationTimeUs,width,height,if (key) headers + data else data)) {
                     syncing = false
                     retryKey = true
@@ -188,6 +232,8 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         } finally { yuv.release() }
         val out = ByteArrayOutputStream()
         if (YuvImage(pixels,ImageFormat.NV21,w,h,null).compressToJpeg(Rect(0,0,w,h),65,out)) {
+            jpegFrames++
+            jpegBytes += out.size()
             send(2,true,frame.timestampNs/1000,w,h,out.toByteArray())
         }
     }
@@ -195,6 +241,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         val packet = ByteBuffer.allocate(18+data.size).put(kind.toByte()).put(if (key) 1.toByte() else 0.toByte())
             .putInt(sequence++).putLong(pts).putShort(w.toShort()).putShort(h.toShort()).put(data)
         val sent = bridge.pushVideoFrame(session,packet.array())
+        if (!sent) pushFailed++
         if (!sent || ++successes >= fps*3) {
             successes = 0
             fps = if (sent) minOf(if (jpeg) 8 else limit,fps+1) else maxOf(3,fps*3/4)

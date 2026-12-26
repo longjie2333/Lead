@@ -28,6 +28,27 @@
 2. 需要运行 TestGOST 时，将 GOST 示例配置复制到临时目录，将公开监听地址改成 127.0.0.1:19443 与 127.0.0.1:19444，保留内部 18080 和 18443。将示例密码替换为测试文件里的 loopback-integration-pass。仅限回环环境。配置测试证书，SAN 包含模板中三个域名，私钥仅交给测试进程。启动 GOST 后将 LEAD_TEST_CERT 环境变量设为本次测试的 PEM 证书路径。运行 go test -timeout 80s -count=10 ./...，结束后关闭测试进程。
 3. 浏览器测试需要 playwright-core 1.66.1 和 FFmpeg。可将 playwright-core 安装到临时 npm 项目，把 NODE_PATH 指向该项目的 node_modules。将 BROWSER_BIN、FFMPEG_BIN 指向 Chromium 系浏览器及 FFmpeg 的可执行文件，根目录运行 node web/tests/browser.mjs。
 
+## 屏幕传输统计
+
+在手机开始共享前开启日志。首条作为基线，之后约每 10 秒采样一次。统计只写本机日志。测试后执行 `adb shell setprop log.tag.LeadVideo INFO` 关闭。
+
+```sh
+adb shell setprop log.tag.LeadVideo DEBUG
+adb logcat -s LeadVideo:D
+```
+
+按 `elapsedMs` 对齐各行。用同一连接内相邻两次的累计值之差除以间隔秒数，得到帧/秒或字节/秒。主连接重连后重新取基线，换 SSRC 或中继编码器实例时分别重取对应基线。静止和持续滑动各测 60 秒，直连和强制中继分开测，切换时两路可能同时发送。
+
+| 阶段 | 读数 |
+|---|---|
+| 采集 | `captured` 是采集回调次数，包含补帧。`peerRefreshes`、`relayStarts`、`refresh` 分别记录直连建立、中继启动和中继内部主动请求补帧的次数。请求可能合并，无法逐一抵扣采集帧。 |
+| 中继编码 | `limited` 为限帧或忙时跳过的输入。H.264 的 `submitted`、`encoded`、`keys` 分别为提交、实际输出和其中的关键帧数。`keyB` 含随帧附带的参数集，`deltaB` 含等待同步时丢弃的预测帧。`syncRequests`、`syncSkipped` 记录同步请求及等待同步时跳过的帧。JPEG 整帧数与字节单列为 `jpeg`、`jpegB`。 |
+| 中继写出 | `wss.Written` 和 `wss.Bytes` 只计成功写入 WebSocket 的帧和字节。`KeyFrames/KeyBytes` 与 `JpegFrames/JpegBytes` 为其中的 H.264 关键帧和 JPEG。每帧含 18 字节应用头。`Replaced` 为队列中被替换的帧，`Rejected` 为队满拒绝，后者已包含在 `pushFailed` 中。 |
+| WebRTC | 按视频 SSRC 读 `framesEncoded`、`keyFramesEncoded`、`framesSent` 和 `packetsSent`。`bytesSent` 是 RTP 负载，`headerBytesSent` 是头和填充。`retransmittedBytesSent` 为重传子集，避免重复相加。缺字段表示实现未提供。 |
+| 手机流量 | `uidTxB`、`uidRxB` 是 Android 对应用 UID 统计的网络层实际收发字节增量，系统无法计数时显示 `unavailable`。 |
+
+同一时间段内，中继图像净字节为 `Δwss.Bytes − 18 × Δwss.Written`。用 `ΔuidTxB − Δwss.Bytes − Σ(ΔbytesSent + ΔheaderBytesSent)` 估算其余上行流量。只扣除本段活跃的视频流。差额还包含信令、心跳、隧道、网络协议及应用其他流量，异步采样和发送缓冲会使短窗口出现偏差。
+
 ## 仍需真机和真实网络验收
 
 - Android 8、14、15 或更高版本分别验证首次导入、覆盖升级、重置、拒绝、录屏授权被系统撤销和前台停止通知。旧账号不应被用于建立连接。

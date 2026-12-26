@@ -222,6 +222,30 @@ func TestRelayResync(t *testing.T) {
 			t.Fatal("queued video did not resync")
 		}
 	}
+	checkVideoStats(t, s, "viewer", videoStats{Replaced: 4, Rejected: 2})
+	if s.VideoStats("other") != "{}" {
+		t.Fatal("wrong viewer received video stats")
+	}
+}
+
+func checkVideoStats(t *testing.T, s *Service, id string, want videoStats) {
+	t.Helper()
+	// The receiver may finish reading just before the writer updates its counters.
+	deadline := time.Now().Add(time.Second)
+	for {
+		var got videoStats
+		raw := s.VideoStats(id)
+		if err := json.Unmarshal([]byte(raw), &got); err != nil || raw == "{}" {
+			t.Fatalf("missing video stats: %q", raw)
+		}
+		if got == want {
+			return
+		}
+		if got.Written >= want.Written || time.Now().After(deadline) {
+			t.Fatalf("video stats %+v, want %+v", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // Optional local integration test using deploy/gost.example.yaml on loopback ports.
@@ -282,13 +306,17 @@ func TestGOST(t *testing.T) {
 	m := expect(t, main, "relay-ready")
 	v := open(m["url"].(string), m["ticket"].(string), "")
 	es.wait(t, "media")
-	if !s.PushVideoFrame(id, []byte("frame")) {
-		t.Fatal("frame rejected")
+	for _, frame := range [][]byte{{1, 1, 42}, {1, 0, 43, 44}, {2, 1, 45, 46, 47}} {
+		if !s.PushVideoFrame(id, frame) {
+			t.Fatal("frame rejected")
+		}
+		kind, b, e := v.ReadMessage()
+		if e != nil || kind != websocket.BinaryMessage || !slices.Equal(b, frame) {
+			t.Fatal("binary frame", e)
+		}
 	}
-	kind, b, e := v.ReadMessage()
-	if e != nil || kind != websocket.BinaryMessage || string(b) != "frame" {
-		t.Fatal("binary frame", e)
-	}
+	written := videoStats{Written: 3, Bytes: 12, KeyFrames: 1, KeyBytes: 3, JpegFrames: 1, JpegBytes: 5}
+	checkVideoStats(t, s, id, written)
 	v.Close()
 	main.WriteJSON(map[string]string{"type": "relay"})
 	next := expect(t, main, "relay-ready")
@@ -301,6 +329,7 @@ func TestGOST(t *testing.T) {
 	}
 	resumed := open(next["url"].(string), next["ticket"].(string), "")
 	es.wait(t, "media")
+	checkVideoStats(t, s, id, written)
 	main.WriteJSON(map[string]string{"type": "ping"})
 	expect(t, main, "pong")
 	main.Close()
@@ -311,6 +340,7 @@ func TestGOST(t *testing.T) {
 	main = open(signalURL, s.token, key)
 	expect(t, main, "config")
 	newID := es.wait(t, "resumed")
+	checkVideoStats(t, s, newID, videoStats{})
 	main.WriteJSON(map[string]string{"type": "relay"})
 	fresh := expect(t, main, "relay-ready")
 	video := open(fresh["url"].(string), fresh["ticket"].(string), "")

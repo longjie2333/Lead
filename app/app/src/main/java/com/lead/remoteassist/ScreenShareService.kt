@@ -8,8 +8,11 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
+import android.net.TrafficStats
 import android.os.Build
 import android.os.IBinder
+import android.os.Process
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
@@ -61,6 +64,49 @@ class ScreenShareService : Service() {
     private var screenCapturer: ScreenCapturerAndroid? = null
     private var captureWidth = 720
     private var captureHeight = 1280
+    private var videoStats: VideoStats? = null
+
+    private inner class VideoStats : Runnable {
+        private val started = SystemClock.elapsedRealtime()
+        private val uid = Process.myUid()
+        private val startTx = TrafficStats.getUidTxBytes(uid)
+        private val startRx = TrafficStats.getUidRxBytes(uid)
+        private val startFrames = screenCapturer!!.numCapturedFrames
+        var relayStarts = 0
+        var peerRefreshes = 0
+
+        private fun bytes(current: Long, start: Long): String =
+            if (start < 0 || current < start) "unavailable" else (current - start).toString()
+
+        override fun run() {
+            if (videoStats !== this || sid.isEmpty() || Lead.share !== this@ScreenShareService) return
+            if (Log.isLoggable(VIDEO_STATS_TAG, Log.DEBUG)) {
+                val sample = "elapsedMs=${SystemClock.elapsedRealtime() - started}"
+                val tx = bytes(TrafficStats.getUidTxBytes(uid), startTx)
+                val rx = bytes(TrafficStats.getUidRxBytes(uid), startRx)
+                val captured = screenCapturer!!.numCapturedFrames - startFrames
+                Log.d(VIDEO_STATS_TAG, "$sample captured=$captured uidTxB=$tx uidRxB=$rx " +
+                    "relayStarts=$relayStarts peerRefreshes=$peerRefreshes wss=${bridge?.videoStats(sid)}")
+                relaySink?.logStats(sample)
+                val viewer = sid
+                peers[viewer]?.getStats { report ->
+                    if (sid != viewer) return@getStats
+                    for (stat in report.statsMap.values) {
+                        if (stat.type == "outbound-rtp" && stat.members["kind"] == "video") {
+                            val rtp = stat.members.filterKeys { it in RTP_FIELDS }
+                            Log.d(VIDEO_STATS_TAG, "$sample rtp=$rtp")
+                        }
+                    }
+                }
+            }
+            Lead.main.postDelayed(this, 10_000)
+        }
+    }
+
+    private fun stopStats() {
+        videoStats?.let { Lead.main.removeCallbacks(it) }
+        videoStats = null
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,6 +147,7 @@ class ScreenShareService : Service() {
     }
 
     override fun onDestroy() {
+        stopStats()
         if (Lead.share === this) {
             Lead.share = null
             Lead.stop()
@@ -157,6 +204,7 @@ class ScreenShareService : Service() {
     }
 
     internal fun pauseViewer() {
+        stopStats()
         val previous = sid
         sid = ""
         removePeer(previous)
@@ -181,6 +229,11 @@ class ScreenShareService : Service() {
     }
 
     private fun connectViewer() {
+        if (Log.isLoggable(VIDEO_STATS_TAG, Log.DEBUG)) {
+            val stats = VideoStats()
+            videoStats = stats
+            Lead.main.post(stats)
+        }
         info()
         if (!Lead.forceRelay) createPeerForViewer(sid)
     }
@@ -235,6 +288,7 @@ class ScreenShareService : Service() {
         sink.profile(qualityProfile.frameRate,qualityProfile.maxBitrateBps)
         if (jpeg) sink.useJpeg()
         videoTrack?.addSink(sink)
+        videoStats?.let { it.relayStarts++ }
         surfaceTextureHelper?.forceFrame()
         Lead.transport = "WSS 中继"
     }
@@ -329,6 +383,7 @@ class ScreenShareService : Service() {
                 if (newState == PeerConnection.PeerConnectionState.CONNECTED) Lead.main.post {
                     if (viewerId == sid && viewerId == Lead.id && peers.containsKey(viewerId)) {
                         if (relaySink == null) Lead.transport = "WebRTC 直连"
+                        videoStats?.let { it.peerRefreshes++ }
                         surfaceTextureHelper?.forceFrame()
                     }
                 }
@@ -618,6 +673,10 @@ class ScreenShareService : Service() {
     }
 
     companion object {
+        private val RTP_FIELDS = setOf(
+            "ssrc", "codecId", "framesEncoded", "keyFramesEncoded", "framesSent", "packetsSent",
+            "bytesSent", "headerBytesSent", "retransmittedBytesSent",
+        )
         private const val TAG = "ScreenShareService"
         const val EXTRA_RESULT_DATA = "extra_result_data"
         private const val ACTION_STOP_SHARE = "com.lead.remoteassist.STOP_SHARE"

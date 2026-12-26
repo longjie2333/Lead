@@ -51,6 +51,8 @@ type session struct {
 	expires   time.Time
 	video     *websocket.Conn
 	frames    chan []byte
+	statsMu   sync.Mutex
+	stats     videoStats
 	ctx       context.Context
 	cancel    context.CancelFunc
 }
