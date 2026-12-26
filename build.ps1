@@ -1,8 +1,8 @@
 # PowerShell 7.3+. Run from any directory. Only local files are built.
 #requires -Version 7.3
 param(
-    [ValidateRange(1,2100000000)][int]$VersionCode = 1000,
-    [ValidatePattern('^[a-zA-Z0-9._-]+$')][string]$VersionName = '1.0.0-beta.1'
+    [ValidateRange(1,2100000000)][int]$VersionCode,
+    [string]$VersionName = $env:VERSION_NAME
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -12,6 +12,8 @@ $originalSdk = $env:ANDROID_HOME
 $originalNdk = $env:ANDROID_NDK_HOME
 Push-Location $PSScriptRoot
 try {
+    if (-not $VersionName) { $VersionName = (Get-Content -Raw VERSION).Trim() }
+    if (-not (Test-Path app/signing.properties)) { throw 'Create app/signing.properties for a signed release.' }
     if (-not $env:ANDROID_HOME) { $env:ANDROID_HOME = "$env:LOCALAPPDATA/Android/Sdk" }
     if (-not $env:ANDROID_NDK_HOME) { $env:ANDROID_NDK_HOME = "$env:ANDROID_HOME/ndk/28.2.13676358" }
     if (-not (Test-Path "$env:ANDROID_NDK_HOME/meta/platforms.json")) { throw 'Missing Android NDK' }
@@ -30,8 +32,8 @@ try {
     gomobile init
     gomobile bind '-target=android/arm64,android/arm,android/amd64' -androidapi 26 -ldflags '-s -w' -o lead.aar .
     Set-Location ../app
-    if (-not (Test-Path signing.properties)) { throw 'Create app/signing.properties for a signed release.' }
-    $tasks = @(':app:assembleRelease',':app:lintRelease',"-PversionCode=$VersionCode","-PversionName=$VersionName")
+    $tasks = @(':app:assembleRelease',':app:lintRelease',"-PversionName=$VersionName")
+    if ($PSBoundParameters.ContainsKey('VersionCode')) { $tasks += "-PversionCode=$VersionCode" }
     if ($env:GRADLE_HOME) { & "$env:GRADLE_HOME/bin/gradle.bat" @tasks }
     else { ./gradlew.bat @tasks }
     $apk = Get-Item "app/build/outputs/apk/release/LeadRemoteAssist-$VersionName.apk"

@@ -26,8 +26,6 @@ jobs:
         with:
           working-directory: app
           gradle-tasks: ${{ matrix.tasks }}
-          version-code: ${{ github.run_number }}
-          version-name: ${{ github.ref_name }}
           artifact-name: example-android-${{ matrix.variant }}
           project-properties: |
             apiBaseUrl=${{ secrets.API_BASE_URL }}
@@ -43,36 +41,7 @@ jobs:
           if-no-files-found: error
 ```
 
-Publishing can stay in a separate job:
-
-```yaml
-jobs:
-  release:
-    runs-on: ubuntu-latest
-    needs: android
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
-
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist/android
-          merge-multiple: true
-
-      - env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mapfile -d '' files < <(find dist/android -type f -print0)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No Android artifacts found."
-            exit 1
-          fi
-
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
-```
+The [Android workflow](../../workflows/android.build.yml) reads the project version, verifies the APK and publishes the draft after checking the uploaded assets.
 
 Important inputs:
 

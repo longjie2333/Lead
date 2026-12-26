@@ -2,22 +2,16 @@ name: Android
 
 on:
   pull_request:
-    branches:
-      - dev
-      - main
-      - master
+    branches: [main]
   push:
-    branches:
-      - dev
-      - main
-      - master
+    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
 
 concurrency:
   group: android-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -26,10 +20,29 @@ jobs:
   android:
     name: Release Build
     runs-on: ubuntu-latest
+    outputs:
+      artifact: ${{ steps.build.outputs.artifact-name }}-apk
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - id: version
+        name: Check release tag against VERSION
+        shell: bash
+        run: |
+          version=$(cat VERSION)
+          if [[ ! "$version" =~ ^[a-z0-9.-]+$ ]]; then
+            echo "::error::Expected a single version in VERSION"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version for this commit"
+            exit 1
+          fi
+          echo "name=$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-java@v4
         with:
@@ -59,17 +72,6 @@ jobs:
           gomobile init
           gomobile bind -target=android/arm64,android/arm -androidapi 26 -ldflags '-s -w' -o lead.aar .
 
-      - id: version
-        name: Resolve Android version
-        shell: bash
-        run: |
-          version_name="${GITHUB_REF_NAME#v}"
-          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
-            version_name="0.0.${GITHUB_RUN_NUMBER}"
-          fi
-          echo "version-code=$((1000+GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
-          echo "version-name=$version_name" >> "$GITHUB_OUTPUT"
-
       - id: build
         name: Build Android artifacts
         uses: ./.github/actions/android-build
@@ -78,22 +80,31 @@ jobs:
           setup-java: 'false'
           setup-android: 'false'
           include-aab: 'false'
+          apk-globs: app/build/outputs/apk/release/*.apk
+          checksum: none
           gradle-tasks: |
             testReleaseUnitTest
             lintRelease
             assembleRelease
-          version-code: ${{ steps.version.outputs.version-code }}
-          version-name: ${{ steps.version.outputs.version-name }}
-          artifact-name: lead-android-${{ steps.version.outputs.version-name }}-${{ github.ref == 'refs/heads/dev' && 'dev' || 'release' }}
+          version-name: ${{ steps.version.outputs.name }}
+          artifact-name: lead-android-${{ steps.version.outputs.name }}-release
           signing-keystore-base64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           signing-store-password: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           signing-key-alias: ${{ secrets.ANDROID_KEY_ALIAS }}
           signing-key-password: ${{ secrets.ANDROID_KEY_PASSWORD }}
 
-      - name: Calculate checksum
+      - name: Verify release APK and calculate checksum
         working-directory: ${{ steps.build.outputs.apk-dir }}
+        shell: bash
+        env:
+          APK: ${{ steps.build.outputs.artifact-name }}.apk
         run: |
-          for file in *.apk; do sha256sum "$file" > "$file.sha256"; done
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            "$tools/apksigner" verify "$APK"
+          fi
+          "$tools/zipalign" -c -P 16 4 "$APK"
+          sha256sum "$APK" > "$APK.sha256"
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
@@ -106,23 +117,25 @@ jobs:
     name: GitHub Release
     runs-on: ubuntu-latest
     needs: android
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Download Android artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: lead-android-*
+          name: ${{ needs.android.outputs.artifact }}
           path: dist/android
-          merge-multiple: true
 
-      - name: Publish Android artifacts
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/android/* --clobber
+      - name: Upload to draft, verify both assets and publish
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const publish = require('./.github/scripts/publish-android.cjs')
+            await publish(github, context.repo, process.env.GITHUB_REF_NAME)

@@ -18,10 +18,25 @@
 本地安装 Node 24、Go 1.27.4、JDK 17、Android SDK 36、Build Tools 35.0.0 和 NDK 28.2.13676358。使用仓库中的 Gradle wrapper。设置 ANDROID_HOME、ANDROID_NDK_HOME、JAVA_HOME，把 Go 安装工具的 bin 目录加入 PATH。使用项目原有签名时保留未跟踪的 app/signing.properties 和密钥库。
 
 ```powershell
-./build.ps1 -VersionCode 1000 -VersionName 1.0.0-beta.1
+./build.ps1
 ```
 
-脚本先生成 Web 资源，然后运行 Go 测试和 gomobile，最后调用 Gradle。产物在 app/app/build/outputs/apk/release。修改 Web 或 Go 后须重新生成 AAR，直接运行 Gradle 不会代为更新。GitHub Actions 仅在推送 v 开头的版本标签时发布 APK 和校验文件。首次切换到单 APK 需重新导入配置，旧账号不迁移。旧版代码可从 9d61947 找回。
+脚本先生成 Web 资源，然后运行 Go 测试和 gomobile，最后调用 Gradle。产物在 app/app/build/outputs/apk/release。修改 Web 或 Go 后须重新生成 AAR，直接运行 Gradle 不会代为更新。首次切换到单 APK 需重新导入配置，旧账号不迁移。旧版代码可从 9d61947 找回。
+
+## 版本与发布
+
+本地脚本、Gradle 和 GitHub Actions 默认读取根目录的 [VERSION](VERSION)。发布前更新并提交这个文件，从该提交推送与文件内容完全匹配的 `v` 前缀标签。推送到 `main`、面向 `main` 的 PR 和手动运行仅构建。
+
+| VERSION 示例 | Git 标签 | GitHub Release |
+|---|---|---|
+| 1.0.0-alpha.1 | v1.0.0-alpha.1 | 预发布 |
+| 1.0.0-beta.6 | v1.0.0-beta.6 | 预发布 |
+| 1.0.0-rc.1 | v1.0.0-rc.1 | 预发布 |
+| 1.0.0 | v1.0.0 | 正式版，标为 Latest |
+
+Gradle 按主版本、次版本、补丁版本、发布阶段和预发布序号计算 `versionCode`。同一版本重复构建得到相同的值。次版本和补丁版本范围为 0–99，预发布序号为 1–99，各段使用十进制且无前导零。本地临时构建可用 `./build.ps1 -VersionName 1.0.0-rc.1`。显式指定的 `VersionCode` 必须与计算结果一致。
+
+标签构建通过 APK 签名和对齐检查后，工作流创建草稿，上传 APK 和 `.apk.sha256`，核对 GitHub 返回的两个附件的大小及 SHA256 后公开。上传或校验失败时可重跑原任务继续处理草稿。已公开版本需要使用新版本号发布更新。
 
 ## 维护
 

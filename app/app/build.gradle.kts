@@ -8,6 +8,34 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+fun androidVersionCode(name: String): Int {
+    val pattern = Regex("""(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(?:-(alpha|beta|rc)\.([1-9][0-9]?))?""")
+    val (major, minor, patch, channel, sequence) = pattern.matchEntire(name)?.destructured
+        ?: error("Invalid version '$name'. Expected X.Y.Z or X.Y.Z-(alpha|beta|rc).N")
+    val stage = when (channel) {
+        "alpha" -> 100
+        "beta" -> 200
+        "rc" -> 300
+        else -> 400
+    }
+    // Reserve two decimal digits each for minor, patch and the prerelease sequence.
+    val base = (major.toLong() * 100 + minor.toInt()) * 100 + patch.toInt()
+    val code = base * 1000 + stage + (sequence.toIntOrNull() ?: 0)
+    require(code <= 2_100_000_000) { "Version '$name' exceeds Android's versionCode limit" }
+    return code.toInt()
+}
+
+val appVersion = providers.gradleProperty("versionName")
+    .orElse(providers.environmentVariable("VERSION_NAME"))
+    .orElse(providers.fileContents(rootProject.layout.projectDirectory.file("../VERSION")).asText.map { it.trim() })
+    .get()
+val appVersionCode = androidVersionCode(appVersion)
+val requestedCode = providers.gradleProperty("versionCode")
+    .orElse(providers.environmentVariable("VERSION_CODE")).orNull
+require(requestedCode == null || requestedCode.toIntOrNull() == appVersionCode) {
+    "Version $appVersion requires versionCode $appVersionCode, got $requestedCode"
+}
+
 val signingPropertiesFile = rootProject.file("signing.properties")
 val signingProperties = Properties()
 
@@ -23,14 +51,8 @@ android {
         applicationId = "com.lead.remoteassist"
         minSdk = 26
         targetSdk = 36
-        versionCode = providers.gradleProperty("versionCode")
-            .orElse(providers.environmentVariable("VERSION_CODE"))
-            .getOrElse("1")
-            .toInt()
-        versionName = providers.gradleProperty("versionName")
-            .orElse(providers.environmentVariable("VERSION_NAME"))
-            .getOrElse("1.0")
-
+        versionCode = appVersionCode
+        versionName = appVersion
     }
 
     signingConfigs {
