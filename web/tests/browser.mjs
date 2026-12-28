@@ -4,28 +4,51 @@ import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import assert from 'node:assert/strict'
 import { unpack } from '../src/relay.js'
-const { chromium } = createRequire(import.meta.url)('playwright-core')
+const { chromium, devices } = createRequire(import.meta.url)('playwright-core')
 const browser = await chromium.launch({executablePath:process.env.BROWSER_BIN, headless:true})
 const origin = 'https://lead.example.com'
-const frame = (jpeg) => {
+const frame = (jpeg, color = 'red', sequence = 0) => {
   const args = jpeg ? ['-f','mjpeg'] : ['-c:v','libx264','-profile:v','baseline','-level','4.0','-f','h264']
-  const data = execFileSync(process.env.FFMPEG_BIN || 'ffmpeg',['-loglevel','error','-f','lavfi','-i','color=c=red:s=128x96','-frames:v','1',...args,'pipe:1'])
+  const data = execFileSync(process.env.FFMPEG_BIN || 'ffmpeg',['-loglevel','error','-f','lavfi','-i','color=c='+color+':s=128x96','-frames:v','1',...args,'pipe:1'])
   const header = Buffer.alloc(18)
   header[0] = jpeg ? 2 : 1
   header[1] = 1
+  header.writeUInt32BE(sequence,2)
+  header.writeUInt32BE(sequence * 125000,10)
   header.writeUInt16BE(128,14)
   header.writeUInt16BE(96,16)
   const packet = Buffer.concat([header,data])
   assert.equal(unpack(new Uint8Array(packet).buffer).width,128)
   return packet
 }
+async function expectColor(page, channel) {
+  await page.locator('canvas').waitFor({state:'visible',timeout:10000})
+  await page.waitForFunction(index => {
+    const pixel = document.querySelector('canvas').getContext('2d').getImageData(50,50,1,1).data
+    return pixel[index] > 180
+  }, channel, {timeout:6000})
+}
 try {
-  for (const mode of ["invitation","p2p","upgrade","h264","jpeg","expiry"]) {
+  for (const mode of ["invitation","p2p","upgrade","iphone","ipad","h264","jpeg","expiry"]) {
     const jpeg = mode === "jpeg"
-    const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true})
+    const ios = mode === 'iphone' || mode === 'ipad'
+    const device = mode === 'iphone' ? devices['iPhone 15'] : {viewport:{width:390,height:844},hasTouch:true}
+    const page = await browser.newPage(device)
     const errors = []
     page.on('pageerror',e => errors.push(e.message))
     if (jpeg) await page.addInitScript(() => { delete window.VideoDecoder })
+    if (ios) await page.addInitScript(ipad => {
+      if (ipad) {
+        // iPadOS can identify itself as a desktop Mac.
+        Object.defineProperty(navigator, 'platform', {value:'MacIntel'})
+        Object.defineProperty(navigator, 'maxTouchPoints', {value:5})
+      }
+      window.codecProbed = false
+      VideoDecoder.isConfigSupported = async () => {
+        window.codecProbed = true
+        return {supported:true}
+      }
+    }, mode === 'ipad')
     await page.route(origin+'/**',route => {
       const path = new URL(route.request().url()).pathname
       const file = new URL('../../core/public'+(path==='/'?'/index.html':path),import.meta.url)
@@ -61,10 +84,12 @@ try {
     if (mode === 'p2p' || mode === 'upgrade') {
       let linked, controls = [], upgraded = false, offer
       const settings = []
-      if (mode === 'upgrade') {
-        const preview = frame(false)
-        await page.routeWebSocket('wss://media.lead.example.com/video', ws => ws.onMessage(() => ws.send(preview)))
-      }
+      let media, relayExpected = mode === 'upgrade'
+      const preview = frame(false)
+      await page.routeWebSocket('wss://media.lead.example.com/video', ws => ws.onMessage(() => {
+        media = ws
+        ws.send(preview)
+      }))
       await page.routeWebSocket('wss://lead.example.com/ws', ws => {
         linked = ws
         ws.onMessage(async raw => {
@@ -91,15 +116,17 @@ try {
           else if (m.type==='control') controls.push(m.action)
           else if (m.type==='quality-mode' || m.type==='control-permission-request') settings.push(m)
           else if (m.type==='direct') upgraded = true
-          else if (m.type==='relay' && mode === 'upgrade') {
+          else if (m.type==='relay') {
+            if (!relayExpected) errors.push('unexpected relay')
             ws.send(JSON.stringify({type:'relay-ready',ticket:'preview',url:'wss://media.lead.example.com/video'}))
           }
-          else if (m.type==='relay') errors.push('unexpected relay')
+          else if (m.type==='jpeg') media.send(frame(true, 'blue', 2))
+          else if (m.type==='keyframe') media.send(frame(true, 'lime', 4))
         })
       })
       await page.goto(origin+'/#/r/'+'a'.repeat(43))
       if (mode === 'upgrade') {
-        await page.waitForFunction(() => document.querySelector('canvas')?.getContext('2d').getImageData(50,50,1,1).data[0]>180, null,{timeout:10000})
+        await expectColor(page, 0)
         linked.send(JSON.stringify(offer))
         await page.locator('canvas').waitFor({state:'hidden',timeout:10000})
       }
@@ -130,6 +157,21 @@ try {
         await page.locator('[title="返回"]').click()
         assert.deepEqual(controls,['back'])
         assert.deepEqual(await page.evaluate(() => commands),['home'])
+      } else {
+        relayExpected = true
+        linked.send(JSON.stringify({type:'stream-info',forceRelay:true,controlEnabled:true}))
+        await expectColor(page, 0)
+        // A decoder can accept new input but stop producing frames after the first one.
+        await page.evaluate(() => {
+          VideoDecoder.prototype.decode = () => {}
+          window.createImageBitmap = async () => { throw new DOMException('Unsupported bitmap', 'NotSupportedError') }
+        })
+        media.send(frame(false, 'blue', 1))
+        await expectColor(page, 2)
+        // The screen can become idle immediately after a damaged update.
+        media.send(frame(true, 'lime', 3).subarray(0, 20))
+        await expectColor(page, 1)
+        console.log('WebRTC to relay, stalled H.264 and successive JPEG frames passed')
       }
       assert.deepEqual(errors,[])
       console.log(mode === 'upgrade' ? 'WSS preview, late WebRTC upgrade and ACK timeout passed' : 'WebRTC + authorized DataChannel passed')
@@ -178,9 +220,9 @@ try {
         }
       })
     }
-    const packet = frame(jpeg)
+    const packet = frame(jpeg || ios)
     let requestedJpeg = false
-    let main, attempts = 0
+    let main, media, attempts = 0
     const handshakes = []
     const controls = []
     await page.routeWebSocket('wss://lead.example.com/ws',ws => ws.onMessage(raw => {
@@ -195,7 +237,7 @@ try {
         if (attempts > 5) return ws.send(JSON.stringify({type:'waiting'}))
         if (attempts === 2) return ws.close({code:4001})
         ws.send(JSON.stringify({type:'config',iceServers:[],resume:'session-test'}))
-        ws.send(JSON.stringify({type:'stream-info',forceRelay:jpeg,controlEnabled:attempts < 5}))
+        ws.send(JSON.stringify({type:'stream-info',forceRelay:jpeg || ios,controlEnabled:attempts < 5}))
       }
       if (m.type==='control') {
         controls.push(m.action)
@@ -204,10 +246,24 @@ try {
       if (m.type==='relay') ws.send(JSON.stringify({type:'relay-ready',ticket:'test',url:'wss://media.lead.example.com/video'}))
       if (m.type==='jpeg') requestedJpeg = true
     }))
-    await page.routeWebSocket('wss://media.lead.example.com/video',ws => ws.onMessage(() => ws.send(packet)))
+    await page.routeWebSocket('wss://media.lead.example.com/video',ws => ws.onMessage(() => {
+      media = ws
+      ws.send(packet)
+    }))
     await page.goto(origin+'/#/r/'+'a'.repeat(43))
-    await page.waitForFunction(() => document.querySelector('canvas')?.getContext('2d').getImageData(50,50,1,1).data[0]>180, null,{timeout:10000})
-    assert.equal(requestedJpeg,jpeg)
+    await expectColor(page, 0)
+    assert.equal(requestedJpeg,jpeg || ios)
+    if (ios) {
+      assert.equal(await page.evaluate(() => window.codecProbed), false)
+      await page.locator('[title="连接监控"]').click()
+      await page.getByText('GOST WSS · JPEG').waitFor({timeout:3000})
+      media.send(frame(true, 'blue', 1))
+      await expectColor(page, 2)
+      assert.deepEqual(errors,[])
+      console.log(mode, 'selected JPEG despite advertised H.264 support and displayed successive frames')
+      await page.close()
+      continue
+    }
     if (jpeg) {
       // Refresh while the old socket is still being released (4001).
       await page.reload()
