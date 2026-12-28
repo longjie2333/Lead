@@ -1,0 +1,9 @@
+{
+  "version": 2,
+  "provider": "cloudflare",
+  "origin": "https://lead.example.com",
+  "mediaOrigin": "https://lead-media.example.com",
+  "tunnelToken": "REPLACE_WITH_TUNNEL_TOKEN",
+  "transport": "auto",
+  "blockSelfControl": false
+}

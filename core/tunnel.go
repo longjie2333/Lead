@@ -1,4 +1,4 @@
-// Package mobile owns the two GOST listeners. Only its small exported API crosses JNI.
+// Package mobile hosts Lead over GOST or Cloudflare Tunnel.
 package mobile
 
 import (
@@ -23,11 +23,19 @@ import (
 )
 
 type config struct {
-	roots                                                                                     *x509.CertPool
-	Version                                                                                   int
-	Origin, MediaOrigin, Server, ServerName, Username, Password, TunnelID, MediaID, Transport string
-	Stun                                                                                      []string
-	BlockSelfControl                                                                          bool
+	Version             int
+	Provider            string `json:",omitempty"`
+	Origin, MediaOrigin string
+	Transport           string
+	Stun                []string
+	BlockSelfControl    bool
+
+	Server, ServerName string
+	Username, Password string
+	TunnelID, MediaID  string
+	roots              *x509.CertPool
+
+	TunnelToken string `json:",omitempty"`
 }
 
 func parse(raw string) (config, error) {
@@ -35,7 +43,20 @@ func parse(raw string) (config, error) {
 	bad := errors.New("配置格式或隧道参数无效")
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if !json.Valid([]byte(raw)) || dec.Decode(&c) != nil || c.Version != 1 {
+	if !json.Valid([]byte(raw)) || dec.Decode(&c) != nil || c.Origin == c.MediaOrigin {
+		return c, bad
+	}
+	switch c.Version {
+	case 1:
+		if c.Provider != "" || c.TunnelToken != "" {
+			return c, bad
+		}
+		c.Provider = "gost"
+	case 2:
+		if c.Provider != "gost" && c.Provider != "cloudflare" {
+			return c, bad
+		}
+	default:
 		return c, bad
 	}
 	for _, o := range []string{c.Origin, c.MediaOrigin} {
@@ -43,27 +64,9 @@ func parse(raw string) (config, error) {
 		if e != nil || u.Scheme != "https" || u.Hostname() == "" || o != "https://"+u.Host || u.User != nil || o != strings.ToLower(o) {
 			return c, bad
 		}
-	}
-	a, e := uuid.Parse(c.TunnelID)
-	b, f := uuid.Parse(c.MediaID)
-	if e != nil || f != nil || a == uuid.Nil || b == uuid.Nil || a == b || c.Origin == c.MediaOrigin {
-		return c, bad
-	}
-	h, p, e := net.SplitHostPort(c.Server)
-	port, err := strconv.ParseUint(p, 10, 16)
-	if e != nil || h == "" || err != nil || port == 0 || c.ServerName == "" || len(c.Username) == 0 || len(c.Username) > 255 {
-		return c, bad
-	}
-	if c.Password == "REPLACE_WITH_PRIVATE_PASSWORD" {
-		return c, errors.New("请替换模板密码，并与 GOST 服务端保持一致")
-	}
-	if len(c.Password) < 16 || len(c.Password) > 255 {
-		return c, errors.New("GOST 密码须为 16–255 字节，请同步修改服务端和手机配置")
-	}
-	switch c.Transport {
-	case "auto", "tls", "quic":
-	default:
-		return c, bad
+		if c.Provider == "cloudflare" && (u.Host != u.Hostname() || !validTunnelHost(u.Host)) {
+			return c, errors.New("Cloudflare 入口须使用不带端口的 HTTPS 域名")
+		}
 	}
 	// Upgrade the two previously shipped templates in memory, preserving custom lists.
 	const cloudflare = "stun:stun.cloudflare.com:3478"
@@ -82,8 +85,37 @@ func parse(raw string) (config, error) {
 			return c, bad
 		}
 	}
-	return c, nil
+	if c.Provider == "cloudflare" {
+		return c, validateCloudflare(c)
+	}
+	return c, validateGOST(c)
 }
+
+func validateGOST(c config) error {
+	a, e := uuid.Parse(c.TunnelID)
+	b, f := uuid.Parse(c.MediaID)
+	if e != nil || f != nil || a == uuid.Nil || b == uuid.Nil || a == b || c.TunnelToken != "" {
+		return errors.New("GOST 隧道参数无效")
+	}
+	h, p, e := net.SplitHostPort(c.Server)
+	port, err := strconv.ParseUint(p, 10, 16)
+	if e != nil || h == "" || err != nil || port == 0 || c.ServerName == "" || len(c.Username) == 0 || len(c.Username) > 255 {
+		return errors.New("GOST 地址或用户名无效")
+	}
+	if c.Password == "REPLACE_WITH_PRIVATE_PASSWORD" {
+		return errors.New("请替换模板密码，并与 GOST 服务端保持一致")
+	}
+	if len(c.Password) < 16 || len(c.Password) > 255 {
+		return errors.New("GOST 密码须为 16–255 字节，请同步修改服务端和手机配置")
+	}
+	switch c.Transport {
+	case "auto", "tls", "quic":
+		return nil
+	default:
+		return errors.New("GOST 传输方式无效")
+	}
+}
+
 func ValidateConfig(raw string) error { _, e := parse(raw); return e }
 
 // Each QUIC stream owns a separate transport so video backpressure cannot block commands.
@@ -150,6 +182,9 @@ func Probe(raw string) error {
 	c, e := parse(raw)
 	if e != nil {
 		return e
+	}
+	if c.Provider == "cloudflare" {
+		return runCloudflare(context.Background(), c, nil, nil)
 	}
 	for _, id := range []string{c.TunnelID, c.MediaID} {
 		ln, e := remote(context.Background(), c, id)

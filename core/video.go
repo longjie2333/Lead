@@ -14,7 +14,7 @@ func (s *Service) startRelay(p *session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p.media != nil {
-		// GOST can retain a half-open TCP stream after the browser has lost it.
+		// A tunnel can retain a half-open stream after the browser has lost it.
 		// Only the authenticated main session can replace its own video channel.
 		if p.video != nil {
 			p.video.Close()
@@ -26,6 +26,11 @@ func (s *Service) startRelay(p *session) {
 	}
 	ctx, cancel := context.WithCancel(p.ctx)
 	p.media, p.stopMedia = ctx, cancel
+	if s.cfg.Provider == "cloudflare" {
+		// Both hostnames share the same registered connector.
+		go s.issue(p, ctx)
+		return
+	}
 	go func() {
 		defer cancel()
 		ln, e := remote(ctx, s.cfg, s.cfg.MediaID)

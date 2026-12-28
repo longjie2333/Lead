@@ -1,8 +1,38 @@
-# GOST v3 配置
+# 隧道配置
+
+同一个 APK 根据导入的 JSON 选择隧道。已有 `version: 1` 配置继续使用 GOST，覆盖安装可保留原邀请链接。`version: 2` 必须提供 `provider`，支持 `cloudflare` 和 `gost`。重新导入配置会更换邀请链接。
+
+## Cloudflare Tunnel
+
+1. 在 Cloudflare 托管的域名下[创建远程管理的 Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)，选择 Cloudflared 类型。每部手机单独创建一个隧道、两个域名，避免[多个副本](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-availability/)分流到其他设备。连接器由 APK 运行，可以直接进入路由配置。
+2. 在该隧道的 Published application routes 添加以下两条路由。将 `example.com` 换为自己的域名，路径留空，服务类型选 HTTP，保留原始 Host。确认两个域名的 DNS 记录指向此隧道，启用 WebSockets 和边缘 HTTPS，给两个域名绕过缓存。
+
+   | 公网域名 | 服务 URL | 用途 |
+   | --- | --- | --- |
+   | `lead.example.com` | `http://127.0.0.1:18080` | 网页、信令、控制 |
+   | `lead-media.example.com` | `http://127.0.0.1:18081` | WSS 视频中继 |
+
+   Lead 用这两个服务地址核对路由，在进程内处理请求。手机无需监听或开放这两个端口。连接器只处理表中两个域名，其他服务、私网和任意 TCP/UDP 转发均不可用。
+
+3. 复制该隧道的 [Tunnel Token](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/remote-tunnel-permissions/)。在项目根目录执行以下命令，按提示粘贴令牌本身。脚本在新的私有目录生成 `lead.json`。
+
+   ```powershell
+   ./deploy/New-LeadConfig.ps1 -Provider cloudflare -Domain example.com -OutputDirectory "$HOME/Lead-CF"
+   ```
+
+   也可复制 [Cloudflare 手机模板](../deploy/lead.cloudflare.example.json)，填写两个小写 HTTPS 源地址和 `tunnelToken`。地址使用默认 HTTPS 端口，省略端口、路径和结尾斜线。`stun` 可省略。令牌持有者可以运行此隧道，泄露后需在 Cloudflare 轮换令牌、断开旧连接并重新导入。
+
+4. 在手机[导入配置](#向手机传递配置)。导入时短暂注册连接器并检查两条路由，验证通过才保存。点击「开始等待」，从其他网络打开邀请链接，再临时启用「仅使用中继」检查视频。停止协助后连接器随会话关闭。
+
+`transport` 设为 `auto` 时先尝试 QUIC，连接失败后尝试 HTTP/2。也可指定 `quic` 或 `http2`。手机网络需允许相应的 [7844 出站流量](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-with-firewall/)，QUIC 使用 UDP，HTTP/2 使用 TCP。若导入成功但网页不可用，检查 DNS、边缘证书及访问策略。若只有中继失败，检查媒体域名和 WebSocket 规则。
+
+## GOST v3
+
+生成脚本默认输出 v1。手动使用 v2 时，把 GOST 手机模板的 `version` 改为 `2` 并增加 `"provider": "gost"`，其他字段沿用 v1。
 
 模板以 GOST 3.3.3 为基线，在同一进程里定义多个监听器。服务器管理员能看到 TLS 终止后的页面、信令和中继画面。只使用自己信任的服务器，关闭请求体、WebSocket 内容记录与调试日志。
 
-## 快速生成配置
+### 快速生成配置
 
 在项目根目录用 PowerShell 7.3 或更高版本执行以下命令，将 `example.com` 换成自己的基础域名。
 
@@ -30,7 +60,7 @@ $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).Trim
 Set-Clipboard "lead://config/$encoded"
 ```
 
-配置链接和二维码可用于获取隧道密码，请通过私密渠道传递。日常远程协助只分享首页生成的邀请链接。
+配置链接和二维码包含或可获取隧道密码或 Tunnel Token，请通过私密渠道传递。日常远程协助只分享首页生成的邀请链接。
 
 ## 分发时预设 Lead 的控制权限
 
@@ -38,7 +68,7 @@ Set-Clipboard "lead://config/$encoded"
 
 手机可在「设置 → 禁止远程操作 Lead」中随时更改，立即生效并保留邀请链接。重新导入时使用新文件的设置。
 
-## Cloudflare DNS 和证书
+## GOST 的 Cloudflare DNS 和证书
 
 以下域名与生成脚本一致，均指向 GOST 服务器的公网地址。
 
@@ -72,7 +102,7 @@ Cloudflare 普通代理支持 [WebSocket](https://developers.cloudflare.com/netw
 
 Cloudflare [支持的 HTTPS 代理端口](https://developers.cloudflare.com/fundamentals/reference/network-ports/)包括 `443`、`2053`、`2083`、`2087`、`2096` 和 `8443`。若 2053 也被占用，可选其他空闲端口并同步修改以上三处。本方案已将 8443 分配给手机隧道。
 
-## 加载配置
+## 加载 GOST 配置
 
 1. 按名称合并 `services` 和 `ingresses`，避免覆盖已有规则。若希望保留无端口的邀请链接，也可省略 `lead-https`，由现有 Nginx 在 443 终止 HTTPS，按两个域名反代到 `http://127.0.0.1:18080`，保留原始 Host、HTTP/1.1 Upgrade 和长连接。
 2. 对外开放 `8443/TCP`。手机配置中的 `server` 保持 `lead-tunnel.example.com:8443`，`serverName` 保持 `lead-tunnel.example.com`。`auto` 和 `tls` 使用 TLS，`quic` 需另放行 `8443/UDP`，连接失败时回退 TLS。`18080` 和 `18443` 仅在服务器回环地址监听，无需对公网开放。

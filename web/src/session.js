@@ -39,6 +39,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let ackTimer
   let preferSocketUntil = 0
   let iceServers = []
+  let relayProvider = 'GOST'
   let statsTimer
   const gestures = bindGestures(layer, () => {
     if (!view.visible || !view.controlEnabled) return null
@@ -183,7 +184,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       if (ws !== socket || !view.relay) return
       update({
         visible: !!mode,
-        routeMode: mode ? 'GOST WSS · ' + mode : '中继重连中',
+        routeMode: mode ? relayProvider + ' WSS · ' + mode : '中继重连中',
         status: mode ? '正在协助' : '正在恢复画面',
         reconnecting: false,
       })
@@ -254,6 +255,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       retryDelay = 1000
       pingTimer = setInterval(() => signal({type:'ping', time:performance.now()}), 2000)
       iceServers = data.iceServers
+      relayProvider = data.provider === 'cloudflare' ? 'Cloudflare' : 'GOST'
       update({ status: '正在连接' })
       directAllowed = true
       localMapped = remoteMapped = false

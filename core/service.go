@@ -95,14 +95,23 @@ func (s *Service) Stop() {
 	s.cancel()
 }
 func (s *Service) serve() {
+	var origin *cfOrigin
+	if s.cfg.Provider == "cloudflare" {
+		origin = s.newCFOrigin()
+		defer origin.Close()
+	}
 	delay := time.Second
+	ready := func() {
+		delay = time.Second
+		s.cb.Event("ready", "", "")
+	}
 	for s.ctx.Err() == nil {
-		ln, e := remote(s.ctx, s.cfg, s.cfg.TunnelID)
-		if e == nil {
-			delay = time.Second
+		if origin != nil {
+			runCloudflare(s.ctx, s.cfg, origin, ready)
+		} else if ln, e := remote(s.ctx, s.cfg, s.cfg.TunnelID); e == nil {
 			srv := httpServer(s.mainHandler())
 			done := context.AfterFunc(s.ctx, func() { srv.Close(); ln.Close() })
-			s.cb.Event("ready", "", "")
+			ready()
 			srv.Serve(ln)
 			srv.Close()
 			done()
@@ -337,7 +346,7 @@ func (s *Service) IceServers() string {
 
 func (s *Service) activate(p *session) {
 	p.active = true
-	b, _ := json.Marshal(map[string]any{"type": "config", "resume": p.resume, "iceServers": json.RawMessage(s.IceServers())})
+	b, _ := json.Marshal(map[string]any{"type": "config", "provider": s.cfg.Provider, "resume": p.resume, "iceServers": json.RawMessage(s.IceServers())})
 	p.out <- b
 }
 func (s *Service) Reject(id string) {
