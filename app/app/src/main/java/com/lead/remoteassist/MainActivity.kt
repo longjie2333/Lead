@@ -33,11 +33,13 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         getSharedPreferences("lead_auth", 0).edit { clear() }
-        if (Lead.config == null) Lead.config = runCatching { SettingsData.load(this) }.getOrNull()
+        val app = applicationContext
+        val coldStart = Lead.config == null
+        if (coldStart) Lead.config = runCatching { SettingsData.load(app) }.getOrNull()
+        if (coldStart || savedInstanceState == null) ConfigStore.checkForUpdates(app)
         val prefs = getSharedPreferences("lead", 0)
         Lead.quality = prefs.getString("quality", "balanced") ?: "balanced"
         Lead.forceRelay = prefs.getBoolean("relay", false)
-        val app = applicationContext
         val manager = getSystemService(MediaProjectionManager::class.java)
         setContent {
             var settings by rememberSaveable { mutableStateOf(false) }
@@ -103,23 +105,9 @@ class MainActivity : ComponentActivity() {
                     Lead.forceRelay = enabled
                     prefs.edit { putBoolean("relay", enabled) }
                 },
-                onBlockSelfControlChange = { enabled ->
-                    val config = Lead.config
-                    if (config != null && !Lead.importing) {
-                        runCatching { config.withBlockSelfControl(enabled).also { it.save(app) } }
-                            .onSuccess {
-                                Lead.config = it
-                                if (Lead.selfControlBlocked) RemoteControlAccessibilityService.clearPending()
-                            }
-                            .onFailure { Lead.status = "保存设置失败" }
-                    }
-                },
-                onReset = { config ->
-                    Lead.stop()
-                    runCatching { SettingsData(config.raw).also { it.save(app) } }
-                        .onSuccess { Lead.config = it }
-                        .onFailure { Lead.status = "重置失败" }
-                },
+                onBlockSelfControlChange = { ConfigStore.setBlockSelfControl(app, it) },
+                onCheckUpdates = { ConfigStore.checkForUpdates(app, manual = true) },
+                onReset = { ConfigStore.resetInvite(app) },
             )
         }
     }

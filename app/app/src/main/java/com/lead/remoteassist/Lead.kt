@@ -12,6 +12,7 @@ import androidx.compose.runtime.setValue
 import mobile.Events
 import mobile.Mobile
 import org.json.JSONObject
+import java.net.URI
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -19,14 +20,19 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal data class SettingsData(val raw: String, val invite: String = token()) {
+internal data class SettingsData(
+    val raw: String,
+    val invite: String = token(),
+    val source: URI? = null,
+    val blockOverride: Boolean? = null,
+) {
     private val json = JSONObject(raw)
     val link = json.getString("origin") + "/#/r/" + invite
-    val blockSelfControl = (json.opt("blockSelfControl") ?: false) as Boolean
+    // Keep the downloaded text intact for SHA-256 comparisons, even after local edits.
+    private val blockDefault = (json.opt("blockSelfControl") ?: false) as Boolean
+    val blockSelfControl = blockOverride ?: blockDefault
 
-    fun withBlockSelfControl(enabled: Boolean): SettingsData {
-        return copy(raw = JSONObject(raw).put("blockSelfControl", enabled).toString())
-    }
+    fun resetInvite() = copy(invite = token())
 
     companion object {
         private const val ALIAS = "lead-invite-v1"
@@ -46,13 +52,20 @@ internal data class SettingsData(val raw: String, val invite: String = token()) 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE,key(),GCMParameterSpec(128, bytes,0,12))
             val obj = JSONObject(String(cipher.doFinal(bytes,12,bytes.size-12), Charsets.UTF_8))
-            return SettingsData(obj.getString("raw"),obj.getString("invite"))
+            return SettingsData(
+                raw = obj.getString("raw"),
+                invite = obj.getString("invite"),
+                source = obj.optString("source").takeIf { it.isNotEmpty() }?.let(::configUri),
+                blockOverride = obj.opt("blockOverride") as? Boolean,
+            )
         }
     }
     fun save(ctx: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE,key())
-        val bytes = JSONObject().put("raw",raw).put("invite",invite).toString().toByteArray()
+        val bytes = JSONObject().put("raw", raw).put("invite", invite)
+            .put("source", source?.toString()).put("blockOverride", blockOverride)
+            .toString().toByteArray()
         val value = Base64.encodeToString(cipher.iv + cipher.doFinal(bytes),Base64.NO_WRAP)
         check(ctx.getSharedPreferences("lead",0).edit().putString("settings",value).commit())
     }
@@ -67,8 +80,11 @@ internal enum class Stage(val label: String) {
 internal object Lead {
     val main = Handler(Looper.getMainLooper())
     var config by mutableStateOf<SettingsData?>(null)
+    // A run keeps the endpoint and defaults it started with, including while an update commits.
+    private var sessionConfig by mutableStateOf<SettingsData?>(null)
+    val currentConfig: SettingsData? get() = sessionConfig ?: config
     var inApp = false
-    val selfControlBlocked: Boolean get() = inApp && config?.blockSelfControl == true
+    val selfControlBlocked: Boolean get() = inApp && currentConfig?.blockSelfControl == true
     var stage by mutableStateOf(Stage.IDLE)
     var allowed by mutableStateOf(false)
     var asking by mutableStateOf(false)
@@ -83,10 +99,15 @@ internal object Lead {
     @Volatile var id = ""
     @Volatile var core: mobile.Service? = null
     var share: ScreenShareService? = null
+    fun applyBlockOverride(enabled: Boolean) {
+        sessionConfig = sessionConfig?.copy(blockOverride = enabled)
+        if (selfControlBlocked) RemoteControlAccessibilityService.clearPending()
+    }
     fun start() {
         val settings = config ?: return
-        if (stage != Stage.IDLE || share != null || importing) return
+        if (stage != Stage.IDLE || share != null || importing || ConfigStore.resetting) return
         val run = ++generation
+        sessionConfig = settings
         stage = Stage.CONNECTING
         runCatching {
             core = Mobile.newService(settings.raw,settings.invite, Events { kind, sid, body ->
@@ -133,6 +154,7 @@ internal object Lead {
         asking = false
         id = ""
         RemoteControlAccessibilityService.clearPending()
+        sessionConfig = null
         stage = Stage.IDLE
         transport = ""
         val previous = core

@@ -3,6 +3,7 @@ package com.lead.remoteassist
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Base64
 import javax.net.ssl.HttpsURLConnection
 
@@ -36,6 +37,11 @@ internal fun configUri(link: String): URI? {
         it.scheme.equals("https", ignoreCase = true) && !it.host.isNullOrEmpty() &&
             it.userInfo == null && it.fragment == null && (it.port == -1 || it.port in 1..65535)
     }
+}
+
+internal fun sameConfig(first: String, second: String): Boolean {
+    val sha256 = MessageDigest.getInstance("SHA-256")
+    return sha256.digest(first.toByteArray()).contentEquals(sha256.digest(second.toByteArray()))
 }
 
 internal fun downloadConfig(source: URI): String {

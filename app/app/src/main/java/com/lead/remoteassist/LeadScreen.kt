@@ -74,9 +74,10 @@ internal fun LeadScreen(
     onQualityChange: (String) -> Unit,
     onRelayChange: (Boolean) -> Unit,
     onBlockSelfControlChange: (Boolean) -> Unit,
-    onReset: (SettingsData) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onReset: () -> Unit,
 ) {
-    val config = Lead.config
+    val config = Lead.currentConfig
     val stage = Lead.stage
     val inSettings = settings && config != null
     var showImport by rememberSaveable { mutableStateOf(false) }
@@ -122,7 +123,7 @@ internal fun LeadScreen(
                     if (inSettings) {
                         SettingsPage(
                             content, config, onQualityChange, onRelayChange, onBlockSelfControlChange, onImport,
-                            onReset = { reset = true },
+                            onCheckUpdates = onCheckUpdates, onReset = { reset = true },
                         )
                     } else {
                         val compact = maxHeight < 520.dp || LocalDensity.current.fontScale > 1.3f
@@ -171,7 +172,7 @@ internal fun LeadScreen(
                             ),
                             onClick = {
                                 reset = false
-                                config?.let(onReset)
+                                onReset()
                             },
                         )
                     }
@@ -209,7 +210,7 @@ private fun SessionAction(stage: Stage, configured: Boolean, onImport: () -> Uni
             text = text,
             modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(),
             minHeight = 54.dp,
-            enabled = !idle || !Lead.importing,
+            enabled = !idle || (!Lead.importing && !ConfigStore.resetting),
             colors = if (idle) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors(
                 color = MiuixTheme.colorScheme.surfaceContainer,
                 textColor = MiuixTheme.colorScheme.error,
@@ -242,7 +243,7 @@ private fun SessionIcon(stage: Stage) {
 @Composable
 private fun SessionStatus(configured: Boolean, stage: Stage) {
     val colors = MiuixTheme.colorScheme
-    val protectLead = Lead.config?.blockSelfControl == true
+    val protectLead = Lead.currentConfig?.blockSelfControl == true
     val title = when {
         !configured -> "远程协助"
         stage == Stage.IDLE -> "准备就绪"
@@ -342,6 +343,7 @@ private fun SettingsPage(
     onRelayChange: (Boolean) -> Unit,
     onBlockSelfControlChange: (Boolean) -> Unit,
     onImport: () -> Unit,
+    onCheckUpdates: () -> Unit,
     onReset: () -> Unit,
 ) {
     val idle = Lead.stage == Stage.IDLE
@@ -378,14 +380,22 @@ private fun SettingsPage(
         Card(Modifier.fillMaxWidth()) {
             SuperArrow(
                 title = if (Lead.importing) "正在导入配置…" else "导入配置",
-                enabled = idle && !Lead.importing,
+                enabled = idle && !Lead.importing && !ConfigStore.resetting,
                 onClick = onImport,
             )
+            if (config.source != null) {
+                HorizontalDivider(divider)
+                BasicComponent(
+                    title = if (ConfigStore.checking) "正在检查配置更新…" else "检查配置更新",
+                    enabled = idle && !Lead.importing && !ConfigStore.checking,
+                    onClick = onCheckUpdates,
+                )
+            }
             HorizontalDivider(divider)
             BasicComponent(
                 title = "重置邀请链接",
                 titleColor = BasicComponentDefaults.titleColor(MiuixTheme.colorScheme.error),
-                enabled = !Lead.importing,
+                enabled = !Lead.importing && !ConfigStore.resetting,
                 onClick = onReset,
             )
         }

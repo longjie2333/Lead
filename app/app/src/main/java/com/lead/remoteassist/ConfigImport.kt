@@ -1,6 +1,5 @@
 package com.lead.remoteassist
 
-import android.content.Context
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +22,7 @@ import com.journeyapps.barcodescanner.CaptureActivity
 import com.journeyapps.barcodescanner.DecoratedBarcodeView
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.lead.remoteassist.ConfigStore.importConfig
 import mobile.Mobile
 import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.extra.SuperDialog
@@ -31,7 +31,6 @@ import top.yukonga.miuix.kmp.icon.extended.Folder
 import top.yukonga.miuix.kmp.icon.extended.Link
 import top.yukonga.miuix.kmp.icon.extended.Scan
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import kotlin.concurrent.thread
 
 class ConfigScanActivity : CaptureActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -44,35 +43,6 @@ class ConfigScanActivity : CaptureActivity() {
             val bottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
             view.updatePadding(bottom = bottom + (16 * resources.displayMetrics.density).toInt())
             insets
-        }
-    }
-}
-
-private fun importConfig(app: Context, onImported: () -> Unit, readError: String, read: () -> String) {
-    if (Lead.stage != Stage.IDLE || Lead.importing) return
-    Lead.importing = true
-    thread {
-        var failure = readError
-        val result = runCatching {
-            val raw = read()
-            failure = "配置格式无效，请检查 JSON 内容"
-            val imported = SettingsData(raw)
-            try {
-                Mobile.probe(raw)
-            } catch (exception: Exception) {
-                failure = exception.message ?: "隧道验证失败"
-                throw exception
-            }
-            failure = "无法安全保存配置，请检查设备存储和密钥库"
-            imported.save(app)
-            imported
-        }
-        Lead.main.post {
-            Lead.importing = false
-            result.onSuccess {
-                Lead.config = it
-                onImported()
-            }.onFailure { Lead.status = failure }
         }
     }
 }
@@ -145,7 +115,7 @@ internal fun ConfigImportDialog(show: Boolean, onDismiss: () -> Unit, onImported
             if (embedded) {
                 importConfig(app, onImported, "配置链接无效或内容过长") { decodeConfigLink(value) }
             } else if (uri != null) {
-                importConfig(app, onImported, "无法下载配置，请检查网络和 JSON 直链") { downloadConfig(uri) }
+                importConfig(app, onImported, "无法下载配置，请检查网络和 JSON 直链", source = uri) { downloadConfig(uri) }
             }
         }
         TextField(
