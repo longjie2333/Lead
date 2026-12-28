@@ -2,6 +2,15 @@
 
 同一个 APK 根据导入的 JSON 选择隧道。已有 `version: 1` 配置继续使用 GOST，覆盖安装可保留原邀请链接。`version: 2` 必须提供 `provider`，支持 `cloudflare` 和 `gost`。重新导入配置会更换邀请链接。
 
+## 多部手机同时使用
+
+**每部手机使用独立的 `lead.json`、网页域名和媒体域名。** 邀请链接中 `#/r/` 后的邀请码由手机在信令连接建立后校验。浏览器发起 HTTP 请求时不会发送 `#` 及其后的内容，隧道入口无法据此选择手机。
+
+- **Cloudflare Tunnel** 每部手机[创建独立的 Tunnel](#cloudflare-tunnel)，使用对应的 `tunnelToken`。同一 Tunnel 的多个连接器会被 Cloudflare 当作副本，流量可能转到另一部手机。
+- **GOST（配置 v1 和 v2）** 多部手机可共用服务器、进程和监听端口。为每部手机[配置两条 Ingress 规则](#在同一台-gost-服务器上添加第二部手机)，分别指向独立的 `tunnelID` 和 `mediaID`。多部手机绑定同一个 ID 时，GOST 会在可用连接器之间分配连接。
+
+如果共用配置的手机同时开启等待，即使各自生成了不同的邀请链接，也可能提示「邀请链接无效」、视频中继失败或断线后无法恢复。可让两部手机同时等待，分别打开各自的邀请链接，确认只有目标手机收到授权请求，再用「仅使用中继」检查各自的画面。
+
 ## Cloudflare Tunnel
 
 1. 在 Cloudflare 托管的域名下[创建远程管理的 Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)，选择 Cloudflared 类型。每部手机单独创建一个隧道、两个域名，避免[多个副本](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-availability/)分流到其他设备。连接器由 APK 运行，可以直接进入路由配置。
@@ -21,6 +30,8 @@
    ```
 
    也可复制 [Cloudflare 手机模板](../deploy/lead.cloudflare.example.json)，填写两个小写 HTTPS 源地址和 `tunnelToken`。地址使用默认 HTTPS 端口，省略端口、路径和结尾斜线。`stun` 可省略。令牌持有者可以运行此隧道，泄露后需在 Cloudflare 轮换令牌、断开旧连接并重新导入。
+
+   添加第二部手机时，可在新 Tunnel 中使用 `lead-b.example.com` 和 `lead-media-b.example.com`，服务 URL 沿用上表。为新 Tunnel 生成配置后，将 JSON 中的 `origin` 和 `mediaOrigin` 同步改为这两个域名对应的 HTTPS 地址。脚本的 `-OutputDirectory` 只指定输出目录。
 
 4. 在手机[导入配置](#向手机传递配置)。导入时短暂注册连接器并检查两条路由，验证通过才保存。点击「开始等待」，从其他网络打开邀请链接，再临时启用「仅使用中继」检查视频。停止协助后连接器随会话关闭。
 
@@ -43,6 +54,22 @@
 脚本在用户目录下新建 `Lead-Private`，生成配对的 `gost-lead.yaml` 和 `lead.json`，包含两个随机 UUID 和专用密码。已有目录不会被覆盖。只将 YAML 合并到现有 GOST 配置，JSON 仅导入本人手机。
 
 也可以手动复制 [GOST 模板](../deploy/gost.example.yaml) 和 [手机模板](../deploy/lead.example.json) 到项目外的私有目录。同步替换两份配置中的示例域名、两个 UUID 和专用密码。密码按 UTF-8 编码须为 **16–255 字节**，建议使用 32 个随机 ASCII 字符。手机在连接前会拒绝长度不符的密码和模板占位密码。
+
+### 在同一台 GOST 服务器上添加第二部手机
+
+假设手机 A 已使用生成脚本的默认域名。下表前两行是 A 的已有路由，后两行是为 B 新增的路由。四个 UUID 各不相同。
+
+| 手机 | 手机配置中的地址 | `lead-ingress` 的 `hostname` | `endpoint` 取值 |
+| --- | --- | --- | --- |
+| A | `origin` | `lead.example.com` | A 的 `tunnelID` |
+| A | `mediaOrigin` | `lead-media.example.com` | A 的 `mediaID` |
+| B | `origin` | `lead-b.example.com` | B 的 `tunnelID` |
+| B | `mediaOrigin` | `lead-media-b.example.com` | B 的 `mediaID` |
+
+1. 给 B 的两个域名配置[DNS 和证书](#gost-的-cloudflare-dns-和证书)。已有泛域名解析和证书可覆盖这两个域名时，仍需在 GOST 中逐条配置映射。
+2. 在私有目录中复制 A 的 `lead.json` 给 B。将 `origin` 和 `mediaOrigin` 中的域名换成表中 B 的域名，保留 `https://` 和原有端口。运行两次 PowerShell 命令 `[guid]::NewGuid().ToString()`，分别填入 B 的 `tunnelID` 和 `mediaID`。沿用同一监听器的 `server`、`serverName`、`username` 和 `password`。重新运行生成脚本会生成新密码，且同一基础域名会生成相同的网页和媒体域名。
+3. 在服务器的 `gost-lead.yaml` 中找到名为 `lead-ingress` 的条目，在其 `rules` 列表末尾追加 B 的两条规则。`hostname` 只填域名，`endpoint` 填 B 对应的 UUID。
+4. 按原有方式[加载 GOST 配置](#加载-gost-配置)，在 B 上导入新 JSON 并分享 B 的邀请链接。
 
 ## 向手机传递配置
 
