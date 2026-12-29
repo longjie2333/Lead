@@ -171,6 +171,20 @@ test('C09 missing ACK remains unknown and prevents subsequent actions', async ()
   f.session.dispose()
 })
 
+test('C09 throwing send remains unknown without replay onto the other channel', async () => {
+  const f = await fixture()
+  await f.ready()
+  const channel = new f.video.constructor()
+  Object.assign(channel, {label:'control', readyState:'open', bufferedAmount:0, send() { throw Error('send failure') }})
+  f.peers[0].emit('datachannel', {channel})
+  f.session.sendControl({action:'tap', x:0.5, y:0.5, durationMs:70})
+  assert.equal(f.view.controlStatus, '操作未确认')
+  assert.equal(f.controls().length, 0)
+  f.session.sendControl({action:'home'})
+  assert.equal(f.controls().length, 0)
+  f.session.dispose()
+})
+
 test('C12 stalled and hidden pages discard input and scheduled long press', async () => {
   const f = await fixture()
   await f.ready()

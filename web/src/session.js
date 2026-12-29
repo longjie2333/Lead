@@ -48,7 +48,6 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let videoFrameCallback
   const freshnessTimer = setInterval(checkFreshness, 100)
   const contextTimer = setInterval(requestControlContext, 250)
-  let ackTimer
   let preferSocketUntil = 0
   let iceServers = []
   let relayProvider = 'GOST'
@@ -514,25 +513,26 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     const frameAgeMs = frameEvidence.mode === 'direct' ? performance.now() - frameEvidence.capturedAt : undefined
     const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch, contextId: controlContext.id,
       geometryId, videoMode: frameEvidence.mode, frameAgeMs, frameTimeUs: frameEvidence.timestamp})
-    let sentDirect = false
-    if (!view.relay && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
-      && performance.now() >= preferSocketUntil && controlChannel.bufferedAmount < 8192) {
-      try {
-        controlChannel.send(message)
-        sentDirect = true
-      } catch { preferSocketUntil = performance.now() + 5000 }
+    const sentDirect = !view.relay && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
+      && performance.now() >= preferSocketUntil && controlChannel.bufferedAmount < 8192
+    try {
+      if (sentDirect) controlChannel.send(message)
+      else socket.send(message)
+    } catch {
+      result.result = 'unknown'
+      preferSocketUntil = performance.now() + 5000
+      gestures.reset()
+      update({ controlStatus: '操作未确认' })
+      return
     }
-    if (!sentDirect) socket.send(message)
     update({ controlChannelLabel: sentDirect ? 'DataChannel' : 'WebSocket', controlStatus: '等待确认' })
-    clearTimeout(ackTimer)
-    ackTimer = setTimeout(() => {
+    result.timer = setTimeout(() => {
       // A late ACK can mean the action already ran. Only switch subsequent commands.
       if (sentDirect) preferSocketUntil = performance.now() + 5000
       result.result = 'unknown'
       gestures.reset()
       update({ controlStatus: '操作未确认' })
     }, 2000 + (command.durationMs || 0))
-    result.timer = ackTimer
   }
 
   function renderControlAck(data) {
