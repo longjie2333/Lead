@@ -54,6 +54,9 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
     private val limited = AtomicLong()
     private var submitted = 0L
     private var encoded = 0L
+    private var pendingOutputs = 0
+    private var pollDelayMs = 6L
+    private var lastSubmitNs = 0L
     private var keys = 0L
     private var keyBytes = 0L
     private var deltaBytes = 0L
@@ -160,13 +163,26 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         drawer!!.drawFrame(frame,gl!!,null,0,0,width,height)
         egl!!.swapBuffers(frame.timestampNs)
         submitted++
+        pendingOutputs++
+        lastSubmitNs = System.nanoTime()
+        pollDelayMs = 6
         worker.removeCallbacks(poll)
         worker.postDelayed(poll,6)
     }
     private val poll = object : Runnable {
         override fun run() {
             if (closed || codec == null) return
-            try { drain(); worker.postDelayed(this,15) } catch (_: Exception) { fallback() }
+            try {
+                val before = encoded
+                drain()
+                if (pendingOutputs == 0) return
+                if (System.nanoTime() - lastSubmitNs >= 2_000_000_000L) {
+                    fallback()
+                    return
+                }
+                pollDelayMs = if (encoded > before) 6 else minOf(200, pollDelayMs * 2)
+                worker.postDelayed(this, pollDelayMs)
+            } catch (_: Exception) { fallback() }
         }
     }
     private fun drain() {
@@ -186,6 +202,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
                 val data = ByteArray(info.size)
                 encoder.getOutputBuffer(index)!!.get(data)
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { headers = data; continue }
+                pendingOutputs = maxOf(0, pendingOutputs - 1)
                 encoded++
                 if (key) {
                     keys++
@@ -270,6 +287,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         releaseSafely("stop codec") { encoder?.stop() }
         releaseSafely("release codec") { encoder?.release() }
         headers = byteArrayOf()
+        pendingOutputs = 0
     }
     @Synchronized
     fun close() {
