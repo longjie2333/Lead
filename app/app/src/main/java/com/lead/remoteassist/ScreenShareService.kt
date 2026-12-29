@@ -82,6 +82,26 @@ class ScreenShareService : Service() {
     private var screenCapturer: ScreenCapturerAndroid? = null
     private var captureWidth = 720
     private var captureHeight = 1280
+    private var geometryId = java.util.UUID.randomUUID().toString()
+    private var geometrySinceUs = System.nanoTime() / 1000
+    private var displayWidth = 0
+    private var displayHeight = 0
+    private var displayRotation = -1
+
+    @Suppress("DEPRECATION")
+    private fun rotation() = getSystemService(WindowManager::class.java).defaultDisplay.rotation
+
+    private fun updateGeometry(metrics: DisplayMetrics) {
+        val nextRotation = rotation()
+        if (displayWidth == metrics.widthPixels && displayHeight == metrics.heightPixels && displayRotation == nextRotation) return
+        displayWidth = metrics.widthPixels
+        displayHeight = metrics.heightPixels
+        displayRotation = nextRotation
+        geometryId = java.util.UUID.randomUUID().toString()
+        geometrySinceUs = System.nanoTime() / 1000
+        controlContexts.clear()
+        RemoteControlAccessibilityService.clearPending()
+    }
     private var videoStats: VideoStats? = null
 
     private inner class VideoStats : Runnable {
@@ -187,6 +207,7 @@ class ScreenShareService : Service() {
     private fun startWebRtc(resultData: Intent) {
         qualityProfile = QualityProfile.fromMode(Lead.quality)
         val metrics = currentDisplayMetrics()
+        updateGeometry(metrics)
         val (width, height) = targetSize(metrics.widthPixels, metrics.heightPixels, qualityProfile.maxLongEdge)
         captureWidth = width
         captureHeight = height
@@ -265,7 +286,7 @@ class ScreenShareService : Service() {
     private fun info() {
         sendJson(JSONObject().put("type","stream-info").put("width",captureWidth).put("height",captureHeight)
             .put("forceRelay",Lead.forceRelay).put("qualityMode",qualityProfile.mode).put("controlEnabled",Lead.allowed)
-            .put("controlEpoch", Lead.controlEpoch))
+            .put("controlEpoch", Lead.controlEpoch).put("geometryId", geometryId).put("geometrySinceUs", geometrySinceUs))
     }
 
     internal fun signal(data: JSONObject) {
@@ -353,10 +374,14 @@ class ScreenShareService : Service() {
         val frameAge = data.optDouble("frameAgeMs")
         val frameTimeUs = data.optDouble("frameTimeUs")
         val relayEvidence = data.optString("videoMode") == "relay"
+        val geometry = data.optString("geometryId")
         val validAtSubmission = {
             val now = System.nanoTime() / 1_000_000.0
             val sourceAge = if (relayEvidence) now - frameTimeUs / 1000 else frameAge + now - issuedAt
-            acceptsControl && now < expires && sourceAge.isFinite() && sourceAge >= 0 && sourceAge < 2000
+            val metrics = currentDisplayMetrics()
+            acceptsControl && now < expires && sourceAge.isFinite() && sourceAge >= 0 && sourceAge < 2000 &&
+                geometry == geometryId && now - sourceAge >= geometrySinceUs / 1000.0 &&
+                metrics.widthPixels == displayWidth && metrics.heightPixels == displayHeight && rotation() == displayRotation
         }
         if (!validAtSubmission()) return done(false)
         if (action == "pointer") return
@@ -551,6 +576,7 @@ class ScreenShareService : Service() {
     private fun applyQualityProfile(profile: QualityProfile) {
         qualityProfile = profile
         val metrics = currentDisplayMetrics()
+        updateGeometry(metrics)
         val (width, height) = targetSize(metrics.widthPixels, metrics.heightPixels, profile.maxLongEdge)
         captureWidth = width
         captureHeight = height

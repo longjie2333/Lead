@@ -40,6 +40,10 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let pendingControl = 0
   let controlContext
   let frameEvidence
+  let geometryId = ''
+  let geometrySinceUs = Infinity
+  let geometryReceivedAt = Infinity
+  let streamWidth = 0, streamHeight = 0
   let videoFrameCallback
   const freshnessTimer = setInterval(checkFreshness, 100)
   const contextTimer = setInterval(requestControlContext, 250)
@@ -282,6 +286,14 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       iceDeadline = setTimeout(iceTimeout, 15000)
     }
     if (data.type === 'stream-info') {
+      if (geometryId !== data.geometryId || streamWidth !== data.width || streamHeight !== data.height) {
+        invalidateFrame()
+        geometryReceivedAt = performance.now()
+      }
+      geometryId = data.geometryId || ''
+      geometrySinceUs = data.geometrySinceUs
+      streamWidth = data.width
+      streamHeight = data.height
       if (controlEpoch !== data.controlEpoch) resetControlSequence()
       controlEpoch = data.controlEpoch || ''
       if (data.qualityMode) setQualityMode(data.qualityMode, false)
@@ -405,13 +417,15 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       if (pc !== peerConnection || view.ended) return
       if (!Number.isFinite(metadata.captureTime)) return finishOnRelay('浏览器缺少采集时间，切换中继')
       firstFrame()
-      frameEvidence = { mode: 'direct', capturedAt: metadata.captureTime, paintedAt: performance.now() }
+      if (metadata.captureTime >= geometryReceivedAt && metadata.width === streamWidth && metadata.height === streamHeight) {
+        frameEvidence = { mode: 'direct', capturedAt: metadata.captureTime, paintedAt: performance.now() }
+      } else invalidateFrame()
       watchVideoFrames(pc)
     })
   }
 
   function freshFrame() {
-    if (!frameEvidence || document.visibilityState === 'hidden') return false
+    if (!frameEvidence || !geometryId || document.visibilityState === 'hidden') return false
     const now = performance.now()
     if (now - frameEvidence.paintedAt >= 2000) return false
     if (frameEvidence.mode === 'direct') {
@@ -419,6 +433,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       return age >= 0 && age < 2000
     }
     if (!controlContext || !Number.isFinite(controlContext.phoneTimeMs)) return false
+    if (frameEvidence.timestamp < geometrySinceUs) return false
     const age = now - controlContext.receivedAt + controlContext.phoneTimeMs - frameEvidence.timestamp / 1000
     return age < 2000
   }
@@ -476,7 +491,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     pendingControl = requestId
     const frameAgeMs = frameEvidence.mode === 'direct' ? performance.now() - frameEvidence.capturedAt : undefined
     const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch, contextId: controlContext.id,
-      videoMode: frameEvidence.mode, frameAgeMs, frameTimeUs: frameEvidence.timestamp})
+      geometryId, videoMode: frameEvidence.mode, frameAgeMs, frameTimeUs: frameEvidence.timestamp})
     let sentDirect = false
     if (!view.relay && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
       && performance.now() >= preferSocketUntil && controlChannel.bufferedAmount < 8192) {

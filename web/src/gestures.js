@@ -42,6 +42,8 @@ export function bindGestures(layer, getMedia, sendControl) {
     event.preventDefault()
     layer.setPointerCapture(event.pointerId)
     const pointer = {
+      mediaWidth: point.mediaWidth,
+      mediaHeight: point.mediaHeight,
       x: point.x,
       y: point.y,
       startX: point.x,
@@ -72,6 +74,7 @@ export function bindGestures(layer, getMedia, sendControl) {
     if (!pointer) return
     const point = videoPoint(event)
     if (!point) return
+    if (point.mediaWidth !== pointer.mediaWidth || point.mediaHeight !== pointer.mediaHeight) return reset()
     event.preventDefault()
     if (Math.hypot(point.x-pointer.startX,point.y-pointer.startY) > 0.015) clearTimeout(longPressTimer)
     pointer.x = point.x
@@ -82,7 +85,8 @@ export function bindGestures(layer, getMedia, sendControl) {
     if (event.button !== undefined && event.button !== 0) return
     const pointer = activePointers.get(event.pointerId)
     if (!pointer) return
-    const point = videoPoint(event) || {x: pointer.x, y: pointer.y}
+    const point = videoPoint(event)
+    if (!point || point.mediaWidth !== pointer.mediaWidth || point.mediaHeight !== pointer.mediaHeight) return reset()
     event.preventDefault()
     pointer.x = point.x
     pointer.y = point.y
@@ -191,7 +195,7 @@ export function bindGestures(layer, getMedia, sendControl) {
     const x = (event.clientX - content.left) / content.width
     const y = (event.clientY - content.top) / content.height
     if (x < 0 || x > 1 || y < 0 || y > 1) return null
-    return {x: clamp(x), y: clamp(y)}
+    return {x: clamp(x), y: clamp(y), mediaWidth: video.videoWidth || video.width, mediaHeight: video.videoHeight || video.height}
   }
 
   return {
