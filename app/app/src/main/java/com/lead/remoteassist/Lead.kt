@@ -108,6 +108,7 @@ internal object Lead {
     fun start() {
         val settings = config ?: return
         if (stage != Stage.IDLE || share != null || importing || ConfigStore.resetting) return
+        if (ConfigStore.probing) { status = "正在验证配置，请稍候"; return }
         val run = ++generation
         sessionConfig = settings
         stage = Stage.CONNECTING

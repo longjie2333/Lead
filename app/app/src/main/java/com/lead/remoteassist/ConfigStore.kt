@@ -22,6 +22,8 @@ internal object ConfigStore {
     private var importGeneration = 0
     var checking by mutableStateOf(false)
         private set
+    var probing by mutableStateOf(false)
+        private set
     var resetting by mutableStateOf(false)
         private set
 
@@ -67,7 +69,7 @@ internal object ConfigStore {
         source: URI? = null,
         read: () -> String,
     ) {
-        if (Lead.stage != Stage.IDLE || Lead.importing || resetting) return
+        if (Lead.stage != Stage.IDLE || Lead.importing || resetting || probing) return
         // Invalidate late responses even when re-importing the same URL.
         importGeneration++
         Lead.importing = true
@@ -108,17 +110,25 @@ internal object ConfigStore {
                 } ?: return@runCatching "配置已是最新"
 
                 // Probing binds the tunnel. Wait if the user started waiting during the download.
-                snapshotFlow { Lead.stage == Stage.IDLE }.first { it }
+                snapshotFlow { Lead.stage == Stage.IDLE && !Lead.importing && !resetting }.first { it }
                 if (generation != importGeneration) return@runCatching null
-                failure = "新配置验证失败，已保留当前配置"
-                val candidate = withContext(Dispatchers.IO) {
-                    original.copy(raw = raw).also { Mobile.probe(raw) }
+                // Main-thread ownership is acquired before suspending. start/import
+                // share this boundary until probe and persistence have completed.
+                probing = true
+                try {
+                    failure = "新配置验证失败，已保留当前配置"
+                    val candidate = withContext(Dispatchers.IO) {
+                        original.copy(raw = raw).also { Mobile.probe(raw) }
+                    }
+                    failure = "保存配置失败"
+                    check(Lead.stage == Stage.IDLE)
+                    val updated = save(app, generation) { latest ->
+                        if (latest === original) candidate else latest?.copy(raw = raw)
+                    }
+                    if (updated) "配置已更新" else null
+                } finally {
+                    probing = false
                 }
-                failure = "保存配置失败"
-                val updated = save(app, generation) { latest ->
-                    if (latest === original) candidate else latest?.copy(raw = raw)
-                }
-                if (updated) "配置已更新" else null
             }.getOrElse { failure }
             checking = false
             if (manual && message != null && generation == importGeneration) {
