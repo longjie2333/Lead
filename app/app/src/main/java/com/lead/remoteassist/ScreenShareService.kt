@@ -248,7 +248,7 @@ class ScreenShareService : Service() {
             Lead.main.post { if (Lead.share === this@ScreenShareService) Lead.stop() }
             stopSelf()
         }
-        screenCapturer!!.initialize(surfaceTextureHelper, this, videoSource!!.capturerObserver)
+        screenCapturer!!.initialize(requireNotNull(surfaceTextureHelper), this, videoSource!!.capturerObserver)
         screenCapturer!!.startCapture(captureWidth, captureHeight)
         videoTrack = peerConnectionFactory!!.createVideoTrack(VIDEO_TRACK_ID, videoSource)
 
