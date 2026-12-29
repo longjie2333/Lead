@@ -404,44 +404,13 @@ class ScreenShareService : Service() {
                 metrics.widthPixels == displayWidth && metrics.heightPixels == displayHeight && rotation() == displayRotation
         }
         if (!validAtSubmission()) return done(ControlResult.REJECTED)
-        val defaultDuration = when (action) { "longPress" -> 650L; "multiSwipe" -> 180L; else -> 120L }
-        val duration = if (data.has("durationMs")) (data.opt("durationMs") as? Number)?.toDouble() else defaultDuration.toDouble()
-        val minimumDuration = when (action) { "longPress" -> 550; "swipe", "multiSwipe" -> 60; else -> 1 }
-        if (duration == null || !duration.isFinite() || duration % 1.0 != 0.0 || duration < minimumDuration || duration > 2000) return done(ControlResult.REJECTED)
-        val durationMs = duration.toLong()
-        if (action == "multiSwipe") {
-            val pointers = data.optJSONArray("pointers") ?: return done(ControlResult.REJECTED)
-            if (pointers.length() !in 1..5) return done(ControlResult.REJECTED)
-            val strokes = mutableListOf<RemoteControlAccessibilityService.PointerStroke>()
-            for (index in 0 until pointers.length()) {
-                val pointer = pointers.optJSONObject(index) ?: return done(ControlResult.REJECTED)
-                strokes += RemoteControlAccessibilityService.PointerStroke(
-                    startX = coordinate(pointer, "startX") ?: return done(ControlResult.REJECTED),
-                    startY = coordinate(pointer, "startY") ?: return done(ControlResult.REJECTED),
-                    endX = coordinate(pointer, "endX") ?: return done(ControlResult.REJECTED),
-                    endY = coordinate(pointer, "endY") ?: return done(ControlResult.REJECTED),
-                )
-            }
-            RemoteControlAccessibilityService.performMultiSwipe(strokes, durationMs, validAtSubmission, ::done)
-            return
+        val input = controlInput(data) ?: return done(ControlResult.REJECTED)
+        if (input.action == "multiSwipe") {
+            RemoteControlAccessibilityService.performMultiSwipe(input.strokes, input.durationMs, validAtSubmission, ::done)
+        } else {
+            RemoteControlAccessibilityService.perform(input.action, input.payload, input.durationMs, validAtSubmission, ::done)
         }
-
-        val payload = mutableMapOf<String, Double>()
-        val keys = when (action) {
-            "tap", "longPress" -> listOf("x", "y")
-            "swipe" -> listOf("startX", "startY", "endX", "endY")
-            "back", "home", "recents" -> emptyList()
-            else -> return done(ControlResult.REJECTED)
-        }
-        for (key in keys) {
-            payload[key] = coordinate(data, key) ?: return done(ControlResult.REJECTED)
-        }
-
-        RemoteControlAccessibilityService.perform(action, payload, durationMs, validAtSubmission, ::done)
     }
-
-    private fun coordinate(data: JSONObject, key: String): Double? =
-        (data.opt(key) as? Number)?.toDouble()?.takeIf { it.isFinite() && it in 0.0..1.0 }
 
     private fun sendControlAck(viewerId: String, requestId: Long, epoch: String, action: String, result: ControlResult, preferDataChannel: Boolean) {
         if (viewerId != sid || viewerId != Lead.id || Lead.reconnecting) return
