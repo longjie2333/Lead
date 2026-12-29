@@ -1,5 +1,23 @@
 # Lead 验证记录
 
+## R02 直连兼容性修复验证
+
+源代码提交为 91350db，分支为 review/architecture-safety-fixes，版本沿用 1.0.0-beta.7。构建遵循 Web → Go Mobile AAR → APK 的资源链路。
+
+| 检查 | 结果与证据范围 |
+| --- | --- |
+| Web | Vite 构建与 12 项原模块回归通过，新增时间元数据短暂/持续缺失、直连帧源时间、分片边界/超限/缺片、过期/隐藏/旧几何拒绝 |
+| 浏览器 | 真实 Edge 的 12 组集成通过，新增原始采集元数据缺失时的 H.264/JPEG 直传、缺少帧回调、晚直连升级及视频通道关闭恢复；操作通过独立控制 DataChannel |
+| Go | go test -count=3 ./... 与 go vet ./... 通过，增加 direct-frames 信令的授权及会话归属回归 |
+| Android 单元测试 | Debug/Release 各 19 项通过，其中新增三项视频分片边界及大小校验测试 |
+| Android Lint | Debug/Release 均为 0 错误、8 警告 |
+| 资源链路 | 三 ABI AAR、Debug APK 的三个 Go 库及 Release APK 的两个 Go 库均包含当前 Web 资源 index-Df8TW0jD.js |
+| 打包 | assembleRelease 与 assembleDebug 通过，Release 使用本地已有发布签名，apksigner verify 与 zipalign -c -P 16 4 通过 |
+
+Release APK 位于 app/app/build/outputs/apk/release/LeadRemoteAssist-1.0.0-beta.7.apk，大小为 73,546,782 字节，SHA-256 为 f2e75824b790d2410be09146fe0ede96b9f08da55301b7be0c3d6810d2b5c892，同目录保存 .sha256 校验文件。Debug APK 位于 app/app/build/outputs/apk/debug/LeadRemoteAssist-1.0.0-beta.7.apk。
+
+本轮浏览器兼容路径使用真实 WebRTC DataChannel、SCTP 分片和 H.264/JPEG 解码，手机信令和编码输入由测试替身提供。Android 分片测试运行在 JVM。adb devices 无连接设备，Android 实际采集/编码、设备间网络延迟、功耗及耐久仍待真机验证。C02 · P1 继续按用户要求暂缓。
+
 ## R01 审查修复验证
 
 本轮源代码位于 review/architecture-safety-fixes 分支，功能版本沿用 1.0.0-beta.7。工具链使用 Go 1.27.5、Node 24.22.2、JDK 17、Gradle 8.14.3、Android SDK 36 和 NDK 28.2.13676358。详细发现与修复状态见 [审查报告](review-report.md)。
