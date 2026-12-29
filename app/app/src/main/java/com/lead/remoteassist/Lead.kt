@@ -152,6 +152,7 @@ internal object Lead {
             .put("controlEpoch", controlEpoch).toString())
     }
     fun stop() {
+        share?.invalidateCapture()
         generation++
         reconnecting = false
         enablingForRequest = false

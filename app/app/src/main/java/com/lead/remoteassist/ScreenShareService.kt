@@ -44,6 +44,13 @@ import kotlin.math.roundToInt
 
 class ScreenShareService : Service() {
     @Volatile private var sid = ""
+    @Volatile private var captureActive = false
+    internal val acceptsControl: Boolean get() = captureActive && Lead.share === this && sid == Lead.id
+
+    internal fun invalidateCapture() {
+        captureActive = false
+        relaySink?.close()
+    }
     private var relaySink: RelaySink? = null
     private var directSelected = false
     private var jpeg = false
@@ -129,6 +136,7 @@ class ScreenShareService : Service() {
             return START_NOT_STICKY
         }
         Lead.share = this
+        captureActive = true
         Lead.stage = Stage.SHARING
         startForegroundCompat()
         if (intent == null) return START_NOT_STICKY
@@ -147,6 +155,7 @@ class ScreenShareService : Service() {
     }
 
     override fun onDestroy() {
+        invalidateCapture()
         stopStats()
         if (Lead.share === this) {
             Lead.share = null
@@ -191,6 +200,10 @@ class ScreenShareService : Service() {
             object : MediaProjection.Callback() {
                 override fun onStop() {
                     Log.i(TAG, "MediaProjection stopped")
+                    invalidateCapture()
+                    Lead.main.post {
+                        if (Lead.share === this@ScreenShareService) Lead.stop()
+                    }
                     stopSelf()
                 }
             },
@@ -300,7 +313,7 @@ class ScreenShareService : Service() {
     }
 
     private fun handleRemoteControl(data: JSONObject, fromDataChannel: Boolean) {
-        if (Lead.reconnecting || sid != Lead.id || Lead.share !== this) return
+        if (!acceptsControl || Lead.reconnecting) return
         val viewerId = data.optString("viewerId")
         val action = data.optString("action")
         val requestId = data.optLong("requestId")
