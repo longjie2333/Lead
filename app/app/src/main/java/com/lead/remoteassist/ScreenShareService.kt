@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.projection.MediaProjection
 import android.net.TrafficStats
 import android.os.Build
 import android.os.IBinder
@@ -31,7 +30,6 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
-import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
@@ -49,6 +47,7 @@ class ScreenShareService : Service() {
 
     internal fun invalidateCapture() {
         captureActive = false
+        screenCapturer?.halt()
         releaseSafely("disable video track") { videoTrack?.setEnabled(false) }
         releaseSafely("stop relay writes") { relaySink?.close() }
     }
@@ -80,7 +79,7 @@ class ScreenShareService : Service() {
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
-    private var screenCapturer: ScreenCapturerAndroid? = null
+    private var screenCapturer: ScreenCapture? = null
     private var captureWidth = 720
     private var captureHeight = 1280
     private var geometryId = java.util.UUID.randomUUID().toString()
@@ -201,7 +200,6 @@ class ScreenShareService : Service() {
         val capturer = screenCapturer
         screenCapturer = null
         releaseSafely("stop capture") { capturer?.stopCapture() }
-        releaseSafely("capture") { capturer?.dispose() }
         val track = videoTrack
         videoTrack = null
         releaseSafely("video track") { track?.dispose() }
@@ -244,21 +242,14 @@ class ScreenShareService : Service() {
 
         surfaceTextureHelper = SurfaceTextureHelper.create("ScreenCaptureThread", eglBase!!.eglBaseContext)
         videoSource = peerConnectionFactory!!.createVideoSource(true)
-        screenCapturer = ScreenCapturerAndroid(
-            resultData,
-            object : MediaProjection.Callback() {
-                override fun onStop() {
-                    Log.i(TAG, "MediaProjection stopped")
-                    invalidateCapture()
-                    Lead.main.post {
-                        if (Lead.share === this@ScreenShareService) Lead.stop()
-                    }
-                    stopSelf()
-                }
-            },
-        )
+        screenCapturer = ScreenCapture(resultData) {
+            Log.i(TAG, "MediaProjection stopped")
+            invalidateCapture()
+            Lead.main.post { if (Lead.share === this@ScreenShareService) Lead.stop() }
+            stopSelf()
+        }
         screenCapturer!!.initialize(surfaceTextureHelper, this, videoSource!!.capturerObserver)
-        screenCapturer!!.startCapture(captureWidth, captureHeight, qualityProfile.frameRate)
+        screenCapturer!!.startCapture(captureWidth, captureHeight)
         videoTrack = peerConnectionFactory!!.createVideoTrack(VIDEO_TRACK_ID, videoSource)
 
         updateIceServers(JSONArray(bridge!!.iceServers()))
@@ -625,7 +616,7 @@ class ScreenShareService : Service() {
         captureWidth = width
         captureHeight = height
         runCatching {
-            screenCapturer?.changeCaptureFormat(captureWidth, captureHeight, profile.frameRate)
+            screenCapturer?.changeCaptureFormat(captureWidth, captureHeight)
         }.onFailure {
             Log.e(TAG, "Change capture format failed: ${it.message}", it)
         }
