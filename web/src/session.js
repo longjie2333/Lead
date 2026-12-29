@@ -38,6 +38,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let controlSequence = 0
   let controlEpoch = ''
   let pendingControl = 0
+  const controlResults = new Map()
   let controlContext
   let frameEvidence
   let geometryId = ''
@@ -138,7 +139,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     socket = undefined
     previous?.close()
     candidates = []
-    clearTimeout(ackTimer)
+    clearControlResults()
     update({
       relay: false,
       visible: false,
@@ -489,6 +490,9 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     if (!controlContext || performance.now() - controlContext.receivedAt >= 1000) return
     const requestId = ++controlSequence
     pendingControl = requestId
+    const result = { requestId, epoch: controlEpoch, action: command.action, result: 'pending' }
+    controlResults.set(requestId, result)
+    if (controlResults.size > 64) controlResults.delete(controlResults.keys().next().value)
     const frameAgeMs = frameEvidence.mode === 'direct' ? performance.now() - frameEvidence.capturedAt : undefined
     const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch, contextId: controlContext.id,
       geometryId, videoMode: frameEvidence.mode, frameAgeMs, frameTimeUs: frameEvidence.timestamp})
@@ -506,14 +510,24 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     ackTimer = setTimeout(() => {
       // A late ACK can mean the action already ran. Only switch subsequent commands.
       if (sentDirect) preferSocketUntil = performance.now() + 5000
+      result.result = 'unknown'
+      gestures.reset()
       update({ controlStatus: '操作未确认' })
     }, 2000 + (command.durationMs || 0))
+    result.timer = ackTimer
   }
 
   function renderControlAck(data) {
-    if (!view.controlEnabled || data.controlEpoch !== controlEpoch || data.requestId !== pendingControl) return
-    pendingControl = 0
-    clearTimeout(ackTimer)
+    if (!Number.isSafeInteger(data.requestId) || data.requestId <= 0 || data.controlEpoch !== controlEpoch) return
+    const result = controlResults.get(data.requestId)
+    if (!result || result.epoch !== data.controlEpoch || result.action !== data.action) return
+    if (!['pending', 'unknown'].includes(result.result)) return
+    if (!['completed', 'cancelled', 'rejected', 'unknown'].includes(data.result)) return
+    if (data.ok !== (data.result === 'completed')) return
+    clearTimeout(result.timer)
+    result.result = data.result
+    if (data.result !== 'unknown' && pendingControl === data.requestId) pendingControl = 0
+    if (data.result === 'unknown') gestures.reset()
     update({ controlStatus: data.ok ? controlActionLabel(data.action) : data.message })
   }
 
@@ -526,8 +540,13 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     controlContext = undefined
     pendingControl = 0
     controlSequence = 0
-    clearTimeout(ackTimer)
+    clearControlResults()
     gestures.reset()
+  }
+
+  function clearControlResults() {
+    for (const result of controlResults.values()) clearTimeout(result.timer)
+    controlResults.clear()
   }
 
   function controlActionLabel(action) {
@@ -572,7 +591,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   function updateControlPermission(enabled) {
     update({ controlEnabled: Boolean(enabled), controlPending: false })
     if (!enabled) {
-      clearTimeout(ackTimer)
+      clearControlResults()
+      pendingControl = 0
       gestures.reset()
     }
     if (enabled) requestControlContext()

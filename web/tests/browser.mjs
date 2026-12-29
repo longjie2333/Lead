@@ -241,7 +241,7 @@ try {
       }
       if (m.type==='control') {
         controls.push(m.action)
-        ws.send(JSON.stringify({type:'control-ack',action:m.action,ok:true}))
+        ws.send(JSON.stringify({type:'control-ack',requestId:m.requestId,controlEpoch:m.controlEpoch,action:m.action,result:'completed',ok:true}))
       }
       if (m.type==='relay') ws.send(JSON.stringify({type:'relay-ready',ticket:'test',url:'wss://media.lead.example.com/video'}))
       if (m.type==='jpeg') requestedJpeg = true
