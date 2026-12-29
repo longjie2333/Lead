@@ -114,6 +114,71 @@ async function fixture() {
   return {session, video, layer, document, sockets, peers, saved, deliver, info, lease, frame, controls, pointer, ack, ready, tick, flush, get view() { return view }}
 }
 
+test('C10 pointer swipes send integer milliseconds across fractional clocks and duration bounds', async () => {
+  for (const [elapsed, expected] of [[20.375, 60], [237.375, 237], [899.75, 900], [1200.125, 900]]) {
+    const f = await fixture()
+    try {
+      await f.ready()
+      f.pointer('pointerdown')
+      f.pointer('pointermove', {clientY:400})
+      await f.tick(elapsed)
+      await f.lease()
+      f.pointer('pointerup', {clientY:400})
+      const [command] = f.controls()
+      assert.equal(f.controls().length, 1)
+      assert.equal(command.action, 'swipe')
+      assert.equal(command.durationMs, expected)
+      assert(Number.isInteger(command.durationMs))
+      assert.equal(command.startY, 0.25)
+      assert.equal(command.endY, 0.625)
+    } finally { f.session.dispose() }
+  }
+})
+
+test('C10 multi-pointer swipes round the longest fractional duration and preserve every stroke', async () => {
+  for (const [elapsed, expected] of [[20.375, 80], [283.5, 284], [899.75, 900], [1200.125, 900]]) {
+    const f = await fixture()
+    try {
+      await f.ready()
+      f.pointer('pointerdown')
+      f.pointer('pointerdown', {pointerId:2, clientX:180})
+      f.pointer('pointermove', {clientY:400})
+      f.pointer('pointermove', {pointerId:2, clientX:180, clientY:400})
+      await f.tick(elapsed)
+      await f.lease()
+      f.pointer('pointerup', {clientY:400})
+      await f.tick(0.125)
+      f.pointer('pointerup', {pointerId:2, clientX:180, clientY:400})
+      const [command] = f.controls()
+      assert.equal(f.controls().length, 1)
+      assert.equal(command.action, 'multiSwipe')
+      assert.equal(command.durationMs, expected)
+      assert(Number.isInteger(command.durationMs))
+      assert.equal(command.pointers.length, 2)
+      assert.deepEqual(Array.from(command.pointers, stroke => stroke.startX), [0.25, 0.5])
+      assert(command.pointers.every(stroke => stroke.startY === 0.25 && stroke.endY === 0.625))
+    } finally { f.session.dispose() }
+  }
+})
+
+test('C10 tap, scheduled long press and wheel keep their fixed integer durations', async () => {
+  const f = await fixture()
+  try {
+    await f.ready()
+    f.pointer('pointerdown')
+    await f.tick(83.375)
+    f.pointer('pointerup')
+    await f.ack()
+    f.pointer('pointerdown')
+    await f.tick(650)
+    f.pointer('pointerup')
+    await f.ack({requestId:2, action:'longPress'})
+    f.layer.emit('wheel', {clientX:90, clientY:160, deltaY:100, preventDefault() {}})
+    assert.deepEqual(f.controls().map(command => [command.action, command.durationMs]),
+      [['tap', 70], ['longPress', 650], ['swipe', 160]])
+  } finally { f.session.dispose() }
+})
+
 test('C01/C08 missing epoch or expired context cannot send', async () => {
   const f = await fixture()
   await f.ready()

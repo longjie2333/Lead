@@ -60,6 +60,33 @@ async function expectColor(page, channel) {
     return pixel[index] > 180
   }, channel, {timeout:6000})
 }
+async function expectPointerSwipe(page, videoMode) {
+  await page.evaluate(() => {
+    const command = commandMessages[0]
+    channel.send(JSON.stringify({type:'control-ack', requestId:command.requestId, controlEpoch:command.controlEpoch,
+      action:command.action, result:'completed', ok:true}))
+  })
+  await page.locator('[title="连接监控"]').click()
+  await page.getByText('主页', {exact:true}).waitFor({timeout:3000})
+  await page.locator('[title="连接监控"]').click()
+  const bounds = await page.locator('[data-channel]').boundingBox()
+  const x = bounds.x + bounds.width / 2
+  const y = bounds.y + bounds.height / 2
+  await page.mouse.move(x, y + 30)
+  await page.mouse.down()
+  await page.mouse.move(x, y)
+  await page.waitForTimeout(237)
+  await page.mouse.move(x, y - 30)
+  await page.mouse.up()
+  await page.waitForFunction(() => commandMessages.length === 2, null, {timeout:3000})
+  const command = await page.evaluate(() => commandMessages[1])
+  assert.equal(command.action, 'swipe')
+  assert.equal(command.videoMode, videoMode)
+  assert.equal(command.geometryId, 'test-geometry')
+  assert(Number.isInteger(command.durationMs), 'pointer duration must satisfy the phone integer contract')
+  assert(command.durationMs >= 60 && command.durationMs <= 900)
+  assert(command.startY > command.endY)
+}
 try {
   for (const mode of ["invitation","p2p","upgrade","capture-metadata","capture-jpeg","capture-upgrade","no-frame-callback","iphone","ipad","h264","jpeg","expiry"]) {
     const timestamped = mode.startsWith('capture-') || mode === 'no-frame-callback'
@@ -215,6 +242,8 @@ try {
         assert(command.frameTimeUs > 0)
         assert.equal(command.frameAgeMs, undefined)
         if (mode === 'capture-metadata') {
+          await expectPointerSwipe(page, 'direct-frames')
+          assert.deepEqual(controls, [])
           relayExpected = true
           clearInterval(directTimer)
           await page.evaluate(() => frameChannel.close())
@@ -254,6 +283,10 @@ try {
       await page.locator('[title="主页"]').click()
       await page.waitForFunction(() => commands.includes('home'),null,{timeout:3000})
       assert.deepEqual(await page.evaluate(() => commands),['home'])
+      if (mode === 'p2p') {
+        await expectPointerSwipe(page, 'direct')
+        assert.deepEqual(controls, [])
+      }
       if (mode === 'upgrade') {
         await page.locator('[title="连接监控"]').click()
         await page.getByText('操作未确认').waitFor({timeout:4000})

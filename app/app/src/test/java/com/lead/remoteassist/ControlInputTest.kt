@@ -37,6 +37,17 @@ class ControlInputTest {
         assertNull(controlInput(multi(1).put("pointers", JSONArray().put(1))))
     }
 
+    @Test fun acceptsIntegerDurationsProducedByBrowserGestures() {
+        for (duration in listOf(60, 80, 160, 237, 284, 900)) {
+            val swipe = stroke().put("action", "swipe").put("durationMs", duration)
+            assertEquals(duration.toLong(), controlInput(swipe)?.durationMs)
+            val multi = JSONObject().put("action", "multiSwipe").put("durationMs", duration)
+                .put("pointers", JSONArray().put(stroke()).put(stroke()))
+            assertEquals(duration.toLong(), controlInput(multi)?.durationMs)
+            assertEquals(2, controlInput(multi)?.strokes?.size)
+        }
+    }
+
     @Test fun preservesSupportedActionsAndDefaults() {
         assertEquals(120L, controlInput(tap())?.durationMs)
         assertEquals(650L, controlInput(tap().put("action", "longPress"))?.durationMs)

@@ -138,7 +138,8 @@ export function bindGestures(layer, getMedia, sendControl) {
     if (pointers.length === 0 || longPressSent) return
 
     if (pointers.length > 1) {
-      const durationMs = Math.max(80, Math.min(900, Math.max(...pointers.map((pointer) => pointer.durationMs || 80))))
+      const longestDuration = Math.max(...pointers.map((pointer) => pointer.durationMs || 80))
+      const durationMs = Math.round(Math.max(80, Math.min(900, longestDuration)))
       sendControl({
         action: 'multiSwipe',
         durationMs,
@@ -158,7 +159,7 @@ export function bindGestures(layer, getMedia, sendControl) {
     const dx = endX - pointer.startX
     const dy = endY - pointer.startY
     const distance = Math.hypot(dx, dy)
-    const durationMs = Math.max(60, Math.min(900, pointer.durationMs || 80))
+    const durationMs = Math.round(Math.max(60, Math.min(900, pointer.durationMs || 80)))
     if (distance < 0.015 && durationMs < 550) {
       sendControl({action: 'tap', x: endX, y: endY, durationMs: 70})
       return
