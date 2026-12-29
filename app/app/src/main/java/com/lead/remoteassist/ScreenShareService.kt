@@ -60,6 +60,8 @@ class ScreenShareService : Service() {
     private val peers = mutableMapOf<String, PeerConnection>()
     private val senders = mutableMapOf<String, RtpSender>()
     private val controlChannels = mutableMapOf<String, DataChannel>()
+    private val videoChannels = mutableMapOf<String, TimestampedVideoChannel>()
+    private var directFrames = false
     private val iceServers = mutableListOf<PeerConnection.IceServer>()
     private var qualityProfile = QualityProfile.BALANCED
     private val controlLedger = ControlLedger()
@@ -270,6 +272,7 @@ class ScreenShareService : Service() {
     }
 
     private fun stopRelay() {
+        directFrames = false
         val sink = relaySink
         relaySink = null
         if (sink != null) {
@@ -309,11 +312,15 @@ class ScreenShareService : Service() {
         when (data.optString("type")) {
             "direct" -> if (peers.containsKey(sid)) {
                 directSelected = true
-                stopRelay()
+                if (data.optBoolean("frames") && directFrames) {
+                    senders[sid]?.setTrack(null, false)
+                } else stopRelay()
                 Lead.transport = "WebRTC 直连"
             }
+            "direct-frames" -> startDirectFrames()
             "relay-only" -> {
                 directSelected = false
+                if (directFrames) stopRelay()
                 removePeer(sid)
                 pendingIce.clear()
             }
@@ -347,7 +354,11 @@ class ScreenShareService : Service() {
     internal fun relay() {
         if (directSelected) return
         if (relaySink != null) { relaySink?.requestKey(); return }
-        val sink = RelaySink(eglBase!!.eglBaseContext, bridge!!, sid, surfaceTextureHelper!!)
+        val service = bridge ?: return
+        val viewer = sid
+        val sink = RelaySink(eglBase!!.eglBaseContext, viewer, surfaceTextureHelper!!) {
+            service.pushVideoFrame(viewer, it)
+        }
         relaySink = sink
         sink.profile(qualityProfile.frameRate,qualityProfile.maxBitrateBps)
         if (jpeg) sink.useJpeg()
@@ -355,6 +366,20 @@ class ScreenShareService : Service() {
         videoStats?.let { it.relayStarts++ }
         surfaceTextureHelper?.forceFrame()
         Lead.transport = "WSS 中继"
+    }
+
+    private fun startDirectFrames() {
+        if (!acceptsControl || directFrames) return
+        val channel = videoChannels[sid] ?: return
+        val useJpeg = jpeg
+        stopRelay()
+        directFrames = true
+        val sink = RelaySink(eglBase!!.eglBaseContext, sid, surfaceTextureHelper!!, "WebRTC 直连", channel::send)
+        relaySink = sink
+        sink.profile(qualityProfile.frameRate, qualityProfile.maxBitrateBps)
+        if (useJpeg) sink.useJpeg()
+        videoTrack?.addSink(sink)
+        surfaceTextureHelper?.forceFrame()
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -392,14 +417,14 @@ class ScreenShareService : Service() {
         val issuedAt = expires - 1000
         val frameAge = data.optDouble("frameAgeMs")
         val frameTimeUs = data.optDouble("frameTimeUs")
-        val relayEvidence = data.optString("videoMode") == "relay"
+        val relayEvidence = data.optString("videoMode") in setOf("relay", "direct-frames")
         val geometry = data.optString("geometryId")
         val validAtSubmission = {
             val now = System.nanoTime() / 1_000_000.0
             val sourceAge = if (relayEvidence) now - frameTimeUs / 1000 else frameAge + now - issuedAt
             val metrics = currentDisplayMetrics()
             acceptsControl && now < expires && sourceAge.isFinite() && sourceAge >= 0 && sourceAge < 2000 &&
-                controlContexts[contextId] == expires && data.optString("videoMode") in setOf("direct", "relay") &&
+                controlContexts[contextId] == expires && data.optString("videoMode") in setOf("direct", "relay", "direct-frames") &&
                 geometry == geometryId && now - sourceAge >= geometrySinceUs / 1000.0 &&
                 metrics.widthPixels == displayWidth && metrics.heightPixels == displayHeight && rotation() == displayRotation
         }
@@ -535,6 +560,7 @@ class ScreenShareService : Service() {
     }
 
     private fun removePeer(viewerId: String) {
+        videoChannels.remove(viewerId)?.close()
         senders.remove(viewerId)
         val channel = controlChannels.remove(viewerId)
         releaseSafely("channel observer") { channel?.unregisterObserver() }
@@ -545,6 +571,8 @@ class ScreenShareService : Service() {
     }
 
     private fun createControlChannel(viewerId: String, peerConnection: PeerConnection) {
+        val videoChannel = peerConnection.createDataChannel("video", DataChannel.Init())
+        if (videoChannel != null) videoChannels[viewerId] = TimestampedVideoChannel(videoChannel)
         val channel = peerConnection.createDataChannel("control", DataChannel.Init().apply {
             ordered = true
         }) ?: return

@@ -3,6 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
+import { frameAssembler } from '../src/relay.js'
 
 async function fixture() {
   let now = 10000, nextTimer = 1, view
@@ -55,7 +56,7 @@ async function fixture() {
   class Clock extends Date { static now() { return 1800000000000 + now } }
   const storage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) }
   const context = vm.createContext({
-    console, Date: Clock, performance: { now: () => now, getEntriesByType: () => [] },
+    console, ArrayBuffer, Date: Clock, performance: { now: () => now, getEntriesByType: () => [] },
     window, document, location: { host: 'lead.example.com' }, navigator: {userAgent: 'iPhone', platform: '', maxTouchPoints: 1},
     localStorage: storage, sessionStorage: storage, WebSocket: Socket, RTCPeerConnection: Peer, MediaStream: class {},
     setTimeout: (callback, delay) => schedule(callback, delay), clearTimeout: id => timers.delete(id),
@@ -268,5 +269,105 @@ test('C11 config-only partial recovery preserves the original outage deadline', 
   await f.flush()
   second.onclose({code: 1006})
   assert.equal(JSON.parse(f.saved.get('lead-resume:' + 't'.repeat(43))).until, original)
+  f.session.dispose()
+})
+
+function fragment(packet, offset = 0, length = packet.byteLength - offset, sequence = 1) {
+  const buffer = new ArrayBuffer(12 + length)
+  const header = new DataView(buffer)
+  header.setUint32(0, sequence)
+  header.setUint32(4, packet.byteLength)
+  header.setUint32(8, offset)
+  new Uint8Array(buffer, 12).set(new Uint8Array(packet, offset, length))
+  return buffer
+}
+
+test('C12 transiently missing capture metadata preserves the native video route', async () => {
+  const f = await fixture()
+  await f.ready()
+  f.frame({captureTime:undefined})
+  assert.equal(f.view.visible, true)
+  await f.tick(1000)
+  f.frame()
+  await f.lease()
+  f.session.sendControl({action:'home'})
+  assert.equal(f.controls()[0].videoMode, 'direct')
+  assert(!f.sockets[0].sent.some(message => ['direct-frames', 'relay-only', 'relay'].includes(message.type)))
+  f.session.dispose()
+})
+
+test('C12 video fragments reassemble at boundaries and a new frame replaces incomplete input', () => {
+  const packet = new Uint8Array(32750).map((_, index) => index % 251).buffer
+  const assemble = frameAssembler()
+  assert.equal(assemble(fragment(packet, 0, 16372)), undefined)
+  assert.equal(assemble(fragment(packet, 16372, 16372)), undefined)
+  assert.deepEqual(assemble(fragment(packet, 32744, 6)), packet)
+  assemble(fragment(packet, 0, 16372))
+  const next = new ArrayBuffer(19)
+  assert.deepEqual(assemble(fragment(next, 0, 19, 2)), next)
+})
+
+test('C12 video fragments reject oversized frames, gaps and mismatched identities', () => {
+  const packet = new ArrayBuffer(100)
+  const assemble = frameAssembler()
+  assert.throws(() => assemble(new ArrayBuffer(12)))
+  const oversized = fragment(packet)
+  new DataView(oversized).setUint32(4, 2 * 1024 * 1024 + 1)
+  assert.throws(() => assemble(oversized))
+  assert.throws(() => assemble(fragment(packet, 1, 10)))
+  assemble(fragment(packet, 0, 50))
+  assert.throws(() => assemble(fragment(packet, 50, 50, 2)))
+  assert.deepEqual(assemble(fragment(packet)), packet)
+})
+
+test('C12 missing capture metadata keeps direct timestamped video and rejects stale, hidden and old geometry input', async () => {
+  const f = await fixture()
+  await f.ready()
+  const channel = new f.video.constructor()
+  Object.assign(channel, {label:'video', readyState:'open'})
+  f.peers[0].emit('datachannel', {channel})
+  f.frame({captureTime:undefined})
+  await f.tick(2000)
+  f.frame({captureTime:undefined})
+  await f.flush()
+  assert(f.sockets[0].sent.some(message => message.type === 'direct-frames'))
+  assert(!f.sockets[0].sent.some(message => message.type === 'relay-only' || message.type === 'relay'))
+  const packet = new ArrayBuffer(19), header = new DataView(packet)
+  header.setUint8(0, 2)
+  header.setBigUint64(6, 12000000n)
+  header.setUint16(14, 720)
+  header.setUint16(16, 1280)
+  const paint = async () => { channel.emit('message', {data:fragment(packet)}); await f.flush() }
+  await paint()
+  await f.lease()
+  f.session.sendControl({action:'home'})
+  assert.equal(f.controls()[0].videoMode, 'direct-frames')
+  assert.equal(f.controls()[0].frameTimeUs, 12000000)
+  assert.equal(f.controls()[0].frameAgeMs, undefined)
+  assert.equal(f.view.directCanvas, true)
+  assert.equal(f.view.relay, false)
+  await f.ack({action:'home'})
+  await f.tick(2100)
+  await f.lease()
+  await paint()
+  f.session.sendControl({action:'home'})
+  assert.equal(f.controls().length, 1)
+  f.document.visibilityState = 'hidden'
+  f.document.emit('visibilitychange')
+  header.setBigUint64(6, 14100000n)
+  await paint()
+  await f.lease()
+  f.session.sendControl({action:'home'})
+  assert.equal(f.controls().length, 1)
+  f.document.visibilityState = 'visible'
+  f.document.emit('visibilitychange')
+  await f.info({geometrySinceUs:14200000, geometryId:'g2'})
+  await paint()
+  await f.lease()
+  f.session.sendControl({action:'home'})
+  assert.equal(f.controls().length, 1)
+  channel.emit('close')
+  assert.equal(f.view.relay, true)
+  assert.equal(f.peers[0].connectionState, 'closed')
   f.session.dispose()
 })

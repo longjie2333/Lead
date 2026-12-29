@@ -23,6 +23,22 @@ function keepFramesFresh(page, ws, packet) {
   const timer = setInterval(send,750)
   page.once('close', () => clearInterval(timer))
 }
+async function sendDirectFrame(page, packet) {
+  await page.evaluate(encoded => {
+    const packet = Uint8Array.from(atob(encoded), character => character.charCodeAt(0))
+    const id = new DataView(packet.buffer).getUint32(2)
+    for (let offset = 0; offset < packet.length; offset += 16372) {
+      const payload = packet.subarray(offset, offset + 16372)
+      const fragment = new Uint8Array(12 + payload.length)
+      const header = new DataView(fragment.buffer)
+      header.setUint32(0, id)
+      header.setUint32(4, packet.length)
+      header.setUint32(8, offset)
+      fragment.set(payload, 12)
+      frameChannel.send(fragment)
+    }
+  }, packet.toString('base64'))
+}
 const frame = (jpeg, color = 'red', sequence = 0) => {
   const args = jpeg ? ['-f','mjpeg'] : ['-c:v','libx264','-profile:v','baseline','-level','4.0','-f','h264']
   const data = execFileSync(process.env.FFMPEG_BIN || 'ffmpeg',['-loglevel','error','-f','lavfi','-i','color=c='+color+':s=128x96','-frames:v','1',...args,'pipe:1'])
@@ -45,12 +61,14 @@ async function expectColor(page, channel) {
   }, channel, {timeout:6000})
 }
 try {
-  for (const mode of ["invitation","p2p","upgrade","capture-metadata","iphone","ipad","h264","jpeg","expiry"]) {
+  for (const mode of ["invitation","p2p","upgrade","capture-metadata","capture-jpeg","capture-upgrade","no-frame-callback","iphone","ipad","h264","jpeg","expiry"]) {
+    const timestamped = mode.startsWith('capture-') || mode === 'no-frame-callback'
+    const lateDirect = mode === 'upgrade' || mode === 'capture-upgrade'
     const jpeg = mode === "jpeg"
     const ios = mode === 'iphone' || mode === 'ipad'
     const device = mode === 'iphone' ? devices['iPhone 15'] : {viewport:{width:390,height:844},hasTouch:true}
     const page = await browser.newPage(device)
-    if (mode !== 'capture-metadata') await page.addInitScript(() => {
+    if (!timestamped) await page.addInitScript(() => {
       const callback = HTMLVideoElement.prototype.requestVideoFrameCallback
       HTMLVideoElement.prototype.requestVideoFrameCallback = function(handler) {
         // The loopback canvas sender has no absolute capture-time extension.
@@ -58,9 +76,10 @@ try {
         return callback.call(this, (now, metadata) => handler(now, {...metadata, captureTime:metadata.receiveTime}))
       }
     })
+    if (mode === 'no-frame-callback') await page.addInitScript(() => { delete HTMLVideoElement.prototype.requestVideoFrameCallback })
     const errors = []
     page.on('pageerror',e => errors.push(e.message))
-    if (jpeg) await page.addInitScript(() => { delete window.VideoDecoder })
+    if (jpeg || mode === 'capture-jpeg') await page.addInitScript(() => { delete window.VideoDecoder })
     if (ios) await page.addInitScript(ipad => {
       if (ipad) {
         // iPadOS can identify itself as a desktop Mac.
@@ -105,13 +124,15 @@ try {
       await page.close()
       continue
     }
-    if (mode === 'p2p' || mode === 'upgrade' || mode === 'capture-metadata') {
+    if (mode === 'p2p' || mode === 'upgrade' || timestamped) {
       let linked, controls = [], upgraded = false, offer
       const settings = []
-      let media, relayExpected = mode !== 'p2p'
+      let media, directTimer, directRequested = false, jpegRequested = false, relayExpected = lateDirect
+      page.once('close', () => clearInterval(directTimer))
       const preview = frame(false)
       await page.routeWebSocket('wss://media.lead.example.com/video', ws => ws.onMessage(() => {
         media = ws
+        page.evaluate(() => { window.relayOpened = true }).catch(() => {})
         keepFramesFresh(page, ws, preview)
       }))
       await page.routeWebSocket('wss://lead.example.com/ws', ws => {
@@ -120,7 +141,7 @@ try {
           const m = JSON.parse(raw)
           if (m.token) {
             ws.send(JSON.stringify({type:'config',iceServers:[]}))
-            ws.send(JSON.stringify(streamInfo(mode !== 'upgrade' ? {width:320,height:160} : {})))
+            ws.send(JSON.stringify(streamInfo(!lateDirect ? {width:320,height:160} : {})))
             offer = await page.evaluate(async () => {
               const pc = window.sender = new RTCPeerConnection({iceServers:[]})
               const canvas = document.createElement('canvas')
@@ -129,38 +150,80 @@ try {
               pc.addTrack(stream.getVideoTracks()[0],stream)
               setInterval(() => {const c=canvas.getContext('2d'); c.fillStyle='red'; c.fillRect(0,0,320,160)},100)
               window.channel = pc.createDataChannel('control')
+              window.frameChannel = pc.createDataChannel('video')
               window.commands = []
-              channel.onmessage = e => commands.push(JSON.parse(e.data).action)
+              window.commandMessages = []
+              channel.onmessage = e => { const message = JSON.parse(e.data); commands.push(message.action); commandMessages.push(message) }
               await pc.setLocalDescription(await pc.createOffer())
               if (pc.iceGatheringState!=='complete') await new Promise(resolve => pc.onicegatheringstatechange = () => { if (pc.iceGatheringState==='complete') resolve() })
               return pc.localDescription.toJSON()
             })
             ws.send(JSON.stringify({type:'candidate', candidate:'invalid', sdpMid:'0', sdpMLineIndex:0}))
-            if (mode !== 'upgrade') ws.send(JSON.stringify(offer))
+            if (!lateDirect) ws.send(JSON.stringify(offer))
           } else if (m.type==='answer') await page.evaluate(answer => sender.setRemoteDescription(answer),m)
           else if (m.type==='control-context-request') contextReply(ws)
           else if (m.type==='control') controls.push(m.action)
           else if (m.type==='quality-mode' || m.type==='control-permission-request') settings.push(m)
-          else if (m.type==='direct') upgraded = true
+          else if (m.type==='direct') {
+            upgraded = true
+            if (m.frames) await page.evaluate(() => { window.timestampedConfirmed = true })
+          }
+          else if (m.type==='direct-frames') {
+            directRequested = true
+            ws.send(JSON.stringify(streamInfo({controlEnabled:true})))
+            const packet = frame(jpegRequested)
+            let sequence = 0
+            const send = async () => {
+              const current = Buffer.from(packet)
+              current.writeUInt32BE(sequence++, 2)
+              current.writeBigUInt64BE(BigInt(Math.floor(phoneNow() * 1000)), 6)
+              await sendDirectFrame(page, current)
+            }
+            await send()
+            directTimer = setInterval(() => send().catch(() => {}), 750)
+          }
           else if (m.type==='relay') {
             if (!relayExpected) errors.push('unexpected relay')
-            if (mode === 'capture-metadata') ws.send(JSON.stringify(streamInfo({controlEnabled:true})))
             ws.send(JSON.stringify({type:'relay-ready',ticket:'preview',url:'wss://media.lead.example.com/video'}))
           }
-          else if (m.type==='jpeg') media.send(frame(true, 'blue', 2))
-          else if (m.type==='keyframe') media.send(frame(true, 'lime', 4))
+          else if (m.type==='jpeg') {
+            jpegRequested = true
+            if (media && !directRequested) media.send(frame(true, 'blue', 2))
+          }
+          else if (m.type==='keyframe' && media && !directRequested) media.send(frame(true, 'lime', 4))
         })
       })
       await page.goto(origin+'/#/r/'+'a'.repeat(43))
-      if (mode === 'capture-metadata') {
+      if (mode === 'capture-upgrade') {
         await expectColor(page, 0)
+        linked.send(JSON.stringify(streamInfo({width:320,height:160})))
+        linked.send(JSON.stringify(offer))
+      }
+      if (timestamped) {
+        await page.waitForFunction(() => window.timestampedConfirmed, null, {timeout:12000})
+        await expectColor(page, 0)
+        await page.waitForFunction(() => frameChannel.readyState === 'open', null, {timeout:3000})
         await page.locator('[title="主页"]').click()
-        await page.locator('[title="连接监控"]').click()
-        await page.getByText('等待确认', {exact:true}).waitFor({timeout:3000})
-        assert.deepEqual(controls, ['home'])
-        assert.deepEqual(await page.evaluate(() => commands), [])
+        await page.waitForFunction(() => commands.includes('home'), null, {timeout:3000})
+        assert.equal(directRequested, true)
+        assert.equal(upgraded, true)
+        assert.equal(!!media, lateDirect)
+        assert.deepEqual(controls, [])
+        assert.deepEqual(await page.evaluate(() => commands), ['home'])
+        const command = await page.evaluate(() => commandMessages[0])
+        assert.equal(command.videoMode, 'direct-frames')
+        assert(command.frameTimeUs > 0)
+        assert.equal(command.frameAgeMs, undefined)
+        if (mode === 'capture-metadata') {
+          relayExpected = true
+          clearInterval(directTimer)
+          await page.evaluate(() => frameChannel.close())
+          await page.waitForFunction(() => window.relayOpened, null, {timeout:5000})
+          await expectColor(page, 0)
+          assert(media, 'closed direct video must recover through relay')
+        }
         assert.deepEqual(errors, [])
-        console.log('Missing capture-time metadata selected relay and retained authorized control')
+        console.log(mode + ': timestamped WebRTC video and authorized direct control passed')
         await page.close()
         continue
       }

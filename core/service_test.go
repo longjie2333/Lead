@@ -199,6 +199,7 @@ func TestSession(t *testing.T) {
 	id := es.wait(t, "request")
 	expect(t, connect(s.token, ""), "error")
 	a.WriteJSON(map[string]string{"type": "control"})
+	a.WriteJSON(map[string]string{"type": "direct-frames"})
 	time.Sleep(50 * time.Millisecond)
 	if len(es) != 0 {
 		t.Fatal("premature control")
@@ -212,6 +213,12 @@ func TestSession(t *testing.T) {
 		t.Fatal("invalid approval")
 	}
 	expect(t, b, "config")
+	if err := b.WriteJSON(map[string]string{"type": "direct-frames"}); err != nil {
+		t.Fatal(err)
+	}
+	if es.wait(t, "signal") != id2 {
+		t.Fatal("direct video request lost session ownership")
+	}
 	s.Stop()
 	if _, _, e := b.ReadMessage(); !websocket.IsCloseError(e, 4000) {
 		t.Fatal("session not revoked")

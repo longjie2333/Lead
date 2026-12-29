@@ -12,8 +12,10 @@
 - stream-info 同步 controlEpoch、geometryId、geometrySinceUs 和 stateSynced。控制许可改变时生成新 controlEpoch。连接与许可构成动作身份范围，requestId 从 1 连续递增，使用 JavaScript 安全正整数。Android 在两条通道共同入口占用身份并缓存最多 64 项记录，淘汰后仍保留序号高水位。相同身份和相同内容复用已有结果，内容冲突、重复旧号及缺序均拒绝。缺序使当前范围停止接收新动作，重新授权或恢复连接后重新开始。
 - 浏览器同时保留一个未决动作。收到对应终态前后续输入丢弃。缺少回执或发送抛出异常后显示操作未确认，并等待该动作结果或新的许可范围。超时只影响后续新动作的通道选择。control-ack 回显 requestId、controlEpoch、action、ok、result 和 message。result 使用 completed、cancelled、rejected、unknown，ok 仅在 completed 时为 true。
 - 控制开启期间，浏览器每 250 毫秒发送 control-context-request。手机以单调时钟签发 control-context，携带随机 contextId、controlEpoch、phoneTimeMs。租约从签发起有效 1000 毫秒，手机最多保存 8 项。control 必须携带当前 contextId，手机在接收和系统提交前检查期限。租约先于动作生成，保守覆盖往返传输、主线程投递和队列等待。
-- control 同时携带 geometryId、videoMode 和源画面依据。direct 使用 frameAgeMs，浏览器根据 requestVideoFrameCallback.captureTime 计算采集年龄，手机再加自租约签发以来的时间。relay 使用 frameTimeUs，沿用二进制帧内手机单调源时间。系统提交时源画面年龄须小于 2000 毫秒，且采集时间属于当前几何。页面隐藏、明确播放失效或画面过期时丢弃未完成手势，通过 input-reset 清除手机租约和待执行队列。恢复后只接收新输入。
-- 缺少采集时间元数据的直连切换到中继。手机周期性重新连接同一虚拟显示输出 Surface，向合成器请求新缓冲区。forceFrame 重复纹理保留原时间。静止画面的真实刷新与停止延迟按平台验收。横竖屏、180 度旋转改变 geometryId，浏览器在同映射的新画面到达后恢复输入。缩放尺寸允许偶数像素取整误差。
+- control 同时携带 geometryId、videoMode 和源画面依据。direct 使用 frameAgeMs，浏览器根据 requestVideoFrameCallback.captureTime 计算采集年龄，手机再加自租约签发以来的时间。relay 和 direct-frames 使用 frameTimeUs，沿用二进制帧内手机单调源时间。系统提交时源画面年龄须小于 2000 毫秒，且采集时间属于当前几何。页面隐藏、明确播放失效或画面过期时丢弃未完成手势，通过 input-reset 清除手机租约和待执行队列。恢复后只接收新输入。
+- 浏览器持续两秒缺少 captureTime，或缺少帧回调 API 时，通过 direct-frames 申请 WebRTC video DataChannel 视频。该通道可靠、有序，与 control 通道独立，复用下述 H.264/JPEG 帧格式。浏览器完成首帧呈现后发送带 frames=true 的 direct，手机停用原生视频发送，Go 停止临时中继。查看和操作均保持直连，缺少时间依据期间暂停输入。视频通道中断或十五秒没有首帧时按既有流程恢复中继。
+- video 通道将一个完整帧拆成至多 16384 字节的二进制消息。每片使用 12 字节大端头，依次为帧序号、完整帧字节数、片在完整帧中的偏移，均为 uint32。完整帧最大 2 MiB，浏览器只保留一个未完成帧，要求偏移连续，偏移为零的新帧替换旧分片。手机发送前核对通道积压和整帧大小的总和至多 2 MiB，发送失败后请求编码器重新同步。数据通道中的真实源时间与中继采用相同校验。
+- 手机周期性重新连接同一虚拟显示输出 Surface，向合成器请求新缓冲区。forceFrame 重复纹理保留原时间。静止画面的真实刷新与停止延迟按平台验收。横竖屏、180 度旋转改变 geometryId，浏览器在同映射的新画面到达后恢复输入。缩放尺寸允许偶数像素取整误差。
 - 坐标必须为 0..1 的有限数值，缺失及非法值拒绝。手势时长为整数，最大 2000 毫秒。tap 最小 1 毫秒，longPress 最小 550 毫秒，swipe 和 multiSwipe 最小 60 毫秒。多指范围为 1..5，全部轨迹均需合法。缺省时长分别为 tap/swipe 120、longPress 650、multiSwipe 180 毫秒。
 - 系统回调在声明时长加 1000 毫秒后仍未到达时，结果为 unknown，手机撤销控制并保留活动动作，直到系统给出终态。已提交动作按 Android 实际完成或取消结果处理。缺少必要控制字段的旧页面收到刷新提示，更新页面连接旧手机时显示更新应用提示。
 

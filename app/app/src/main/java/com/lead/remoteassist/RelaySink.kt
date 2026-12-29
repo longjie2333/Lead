@@ -25,8 +25,10 @@ import java.util.concurrent.atomic.AtomicLong
 internal const val VIDEO_STATS_TAG = "LeadVideo"
 
 /** Attach only during fallback. At most one retained texture crosses onto this thread. */
-internal class RelaySink(private val shared: EglBase.Context, private val bridge: mobile.Service,
-                         private val session: String, private val capture: SurfaceTextureHelper) : VideoSink {
+internal class RelaySink(private val shared: EglBase.Context,
+                         private val session: String, private val capture: SurfaceTextureHelper,
+                         private val jpegTransport: String = "JPEG 中继",
+                         private val sendFrame: (ByteArray) -> Boolean) : VideoSink {
     private val thread = HandlerThread("LeadEncoder").apply { start() }
     private val worker = Handler(thread.looper)
     private val busy = AtomicBoolean()
@@ -97,7 +99,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         fps = 8
         releaseCodec()
         refresh.run()
-        Lead.main.post { if (!closed && Lead.id == session) Lead.transport = "JPEG 中继" }
+        Lead.main.post { if (!closed && Lead.id == session) Lead.transport = jpegTransport }
     }
     private fun sync() {
         if (codec != null) syncRequests++
@@ -258,7 +260,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         if (closed || session != Lead.id) return false
         val packet = ByteBuffer.allocate(18+data.size).put(kind.toByte()).put(if (key) 1.toByte() else 0.toByte())
             .putInt(sequence++).putLong(pts).putShort(w.toShort()).putShort(h.toShort()).put(data)
-        val sent = bridge.pushVideoFrame(session,packet.array())
+        val sent = sendFrame(packet.array())
         if (!sent) pushFailed++
         if (!sent || ++successes >= fps*3) {
             successes = 0

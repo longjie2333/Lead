@@ -6,6 +6,7 @@ export const qualityOptions = { speed: '流畅', balanced: '均衡', quality: '�
 export const initialView = {
   visible: false,
   relay: false,
+  directCanvas: false,
   ended: false,
   reconnecting: false,
   status: '正在连接',
@@ -35,6 +36,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let socket
   let peerConnection
   let controlChannel
+  let videoChannel, directReceiver, timestampedRequested = false, directFramesStarted = false, directFrameDeadline
+  let missingCaptureSince
   let controlSequence = 0
   let controlEpoch = ''
   let pendingControl = 0
@@ -54,7 +57,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let statsTimer
   const gestures = bindGestures(layer, () => {
     if (!view.visible || !view.controlEnabled || !freshFrame()) return null
-    return view.relay ? canvas : video
+    return view.relay || view.directCanvas ? canvas : video
   }, sendControl)
 
   // Transport callbacks need the latest permissions synchronously. Publish a
@@ -141,6 +144,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     clearControlResults()
     update({
       relay: false,
+      directCanvas: false,
       visible: false,
       routeMode: '--',
       routeDetail: '--',
@@ -153,6 +157,12 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function cleanupPeer() {
+    clearTimeout(directFrameDeadline)
+    timestampedRequested = false
+    directFramesStarted = false
+    missingCaptureSince = undefined
+    videoChannel = undefined
+    directReceiver?.close()
     if (videoFrameCallback !== undefined) video.cancelVideoFrameCallback?.(videoFrameCallback)
     videoFrameCallback = undefined
     clearTimeout(disconnected)
@@ -209,6 +219,27 @@ export function startSession(token, { video, canvas, layer }, onChange) {
         reconnecting: false,
       })
     })
+    directReceiver = mediaReceiver(canvas, data => {
+      if (ws !== socket) return
+      if (data.type === 'direct-video-failed') finishOnRelay('直连视频通道中断')
+      else signal(data)
+    }, (mode, frame) => {
+      if (ws !== socket || !timestampedRequested || !peerConnection) return
+      if (!mode) return invalidateFrame()
+      if (!view.directCanvas) {
+        invalidateFrame()
+        clearTimeout(deadline)
+        clearTimeout(iceDeadline)
+        clearTimeout(directFrameDeadline)
+        receiver.close()
+        update({ relay: false, directCanvas: true, routeMode: 'WebRTC 直连', routeDetail: '--' })
+        signal({type:'direct', frames:true})
+        renderControlChannel()
+        updateStats()
+      }
+      frameEvidence = { mode: 'direct-frames', timestamp: frame.timestamp, width: frame.width, height: frame.height, paintedAt: performance.now() }
+      update({ visible: true, status: '正在协助', reconnecting: false })
+    })
     if (resume) responseTimer = setTimeout(lostConnection, 15000)
     ws.onopen = () => {
       if (ws === socket) signal(resume ? {token, resume} : {token})
@@ -231,7 +262,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     if (view.relay || view.ended) return
     clearTimeout(deadline)
     gestures.reset()
-    update({ visible: false, relay: true, status: '正在切换中继' })
+    update({ visible: false, relay: true, directCanvas: false, status: '正在切换中继' })
     if (directAllowed) update({ routeDetail: '协商中' })
     signal({type:'relay'})
   }
@@ -351,7 +382,16 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   async function acceptOffer(sdp) {
     const pc = peerConnection = new RTCPeerConnection({iceServers})
     peerConnection.addEventListener('datachannel', (event) => {
-      if (pc !== peerConnection || event.channel.label !== 'control') return
+      if (pc !== peerConnection) return
+      if (event.channel.label === 'video') {
+        videoChannel = event.channel
+        videoChannel.addEventListener('open', () => {
+          if (pc === peerConnection && timestampedRequested) startDirectFrames(pc)
+        })
+        if (videoChannel.readyState === 'open' && timestampedRequested) startDirectFrames(pc)
+        return
+      }
+      if (event.channel.label !== 'control') return
       controlChannel = event.channel
       controlChannel.addEventListener('open', renderControlChannel)
       controlChannel.addEventListener('close', renderControlChannel)
@@ -399,6 +439,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function firstFrame() {
+    if (timestampedRequested) return
     if (!peerConnection || view.ended || !video.videoWidth || video.readyState < 2) return
     clearTimeout(deadline)
     clearTimeout(iceDeadline)
@@ -414,21 +455,41 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function watchVideoFrames(pc) {
-    if (!video.requestVideoFrameCallback) return finishOnRelay('浏览器缺少帧时间，切换中继')
+    if (!video.requestVideoFrameCallback) return requestDirectFrames(pc)
     videoFrameCallback = video.requestVideoFrameCallback((now, metadata) => {
       videoFrameCallback = undefined
       if (pc !== peerConnection || view.ended) return
+      firstFrame()
       if (!Number.isFinite(metadata.captureTime)) {
-        if (performance.now() - geometryReceivedAt >= 2000) return finishOnRelay('浏览器缺少采集时间，切换中继')
+        missingCaptureSince ??= performance.now()
+        invalidateFrame()
+        if (performance.now() - missingCaptureSince >= 2000) return requestDirectFrames(pc)
         watchVideoFrames(pc)
         return
       }
-      firstFrame()
+      missingCaptureSince = undefined
       if (metadata.captureTime >= geometryReceivedAt && matchesGeometry(metadata.width, metadata.height)) {
         frameEvidence = { mode: 'direct', capturedAt: metadata.captureTime, width: metadata.width, height: metadata.height, paintedAt: performance.now() }
       } else invalidateFrame()
       watchVideoFrames(pc)
     })
+  }
+
+  function requestDirectFrames(pc) {
+    if (pc !== peerConnection || timestampedRequested) return
+    timestampedRequested = true
+    invalidateFrame()
+    directFrameDeadline = setTimeout(() => {
+      if (pc === peerConnection) finishOnRelay('直连视频通道无首帧')
+    }, 15000)
+    if (videoChannel?.readyState === 'open') startDirectFrames(pc)
+  }
+
+  async function startDirectFrames(pc) {
+    if (directFramesStarted) return
+    directFramesStarted = true
+    await directReceiver.open({channel:videoChannel})
+    if (pc === peerConnection && timestampedRequested) signal({type:'direct-frames'})
   }
 
   function freshFrame() {
@@ -470,6 +531,10 @@ export function startSession(token, { video, canvas, layer }, onChange) {
 
   function visibilityChanged() {
     invalidateFrame()
+  }
+
+  function videoUnavailable() {
+    if (!timestampedRequested) invalidateFrame()
   }
 
   async function updateStats() {
@@ -631,7 +696,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   } catch {}
   video.addEventListener('playing', firstFrame)
   video.addEventListener('loadeddata', firstFrame)
-  for (const event of ['stalled', 'waiting', 'emptied', 'pause', 'error']) video.addEventListener(event, invalidateFrame)
+  for (const event of ['stalled', 'waiting', 'emptied', 'pause', 'error']) video.addEventListener(event, videoUnavailable)
   document.addEventListener('visibilitychange', visibilityChanged)
   window.addEventListener('pagehide', leavePage)
   window.addEventListener('online', retryOnline)
@@ -646,7 +711,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       clearInterval(contextTimer)
       clearInterval(freshnessTimer)
       document.removeEventListener('visibilitychange', visibilityChanged)
-      for (const event of ['stalled', 'waiting', 'emptied', 'pause', 'error']) video.removeEventListener(event, invalidateFrame)
+      for (const event of ['stalled', 'waiting', 'emptied', 'pause', 'error']) video.removeEventListener(event, videoUnavailable)
       window.removeEventListener('pagehide', leavePage)
       window.removeEventListener('online', retryOnline)
       video.removeEventListener('playing', firstFrame)
