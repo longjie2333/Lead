@@ -161,7 +161,11 @@ class ScreenShareService : Service() {
             return START_NOT_STICKY
         }
 
-        sid = intent?.getStringExtra("session") ?: ""
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        sid = intent.getStringExtra("session") ?: ""
         bridge = Lead.core
         if (sid.isBlank() || sid != Lead.id || Lead.stage != Stage.CONSENT || bridge?.approve(sid) != true) {
             stopSelf()
@@ -171,7 +175,6 @@ class ScreenShareService : Service() {
         captureActive = true
         Lead.stage = Stage.SHARING
         startForegroundCompat()
-        if (intent == null) return START_NOT_STICKY
         val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
         } else {
