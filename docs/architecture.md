@@ -6,7 +6,7 @@ GOST 模式直接调用连接器的 Binder.Bind，得到远程 net.Listener 后�
 
 Cloudflare 模式使用 cloudflared 的连接和注册模块，向边缘节点建立一条 QUIC 或 HTTP/2 连接。连接器完成注册并核对远程下发的两个域名及服务地址后才报告就绪。导入探测期间拒绝访问。运行时通过 net.Pipe 将请求交给应用内 HTTP 服务，视频入口按当前会话的媒体上下文及一次性票据放行。公网 HTTPS 在 Cloudflare 终止。
 
-Kotlin 通过 gomobile 回调收取信令。每次启动关联独立代次，旧会话回调无法重新获得授权。手机本人通过系统授权后，前台服务创建一个 ScreenCapturerAndroid 和 VideoTrack。WebRTC 首选直连，ICE 可以使用配置中的 STUN。默认均衡画质长边 1280、24 FPS、2 Mbps。流畅与高清的上限分别为 960/15/0.9 和 1600/30/3。
+Kotlin 通过 gomobile 回调收取信令。每次启动关联独立代次，旧会话回调按代次丢弃。手机本人通过系统授权后，前台服务创建一个 ScreenCapture 和 VideoTrack，共用一个 MediaProjection、VirtualDisplay 和 Surface。静止时周期性请求合成器刷新输出，采集时间随帧保留。WebRTC 首选直连，缺少可用采集时间时切换中继，ICE 可以使用配置中的 STUN。默认均衡画质长边 1280、24 FPS、2 Mbps。流畅与高清的上限分别为 960/15/0.9 和 1600/30/3。
 
 收到配置 4 秒仍无画面时，浏览器申请 WSS 中继，同时等待 WebRTC 首帧。等待 offer 的上限为 15 秒，收到 offer 后给协商和解码首帧 15 秒。直连出画后关闭媒体隧道并移除中继编码器。协商失败、超时或直连断开持续 3 秒时释放 WebRTC，使用中继。开启「仅使用中继」时直接申请 WSS。
 
