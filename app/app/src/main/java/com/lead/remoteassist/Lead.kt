@@ -135,12 +135,18 @@ internal object Lead {
             }
             "request" -> { id = sid; stage = Stage.REQUEST }
             "closed" -> if (sid == id) {
-                if (stage == Stage.SHARING || stage == Stage.CONSENT) stop()
-                else { id = ""; stage = Stage.WAITING }
+                if (stage == Stage.SHARING) stop()
+                else cancelRequest(sid)
             }
             "signal" -> if (sid == id && !reconnecting) runCatching { share?.signal(JSONObject(body)) }
             "media" -> if (sid == id && !reconnecting) share?.relay()
         }
+    }
+    fun cancelRequest(request: String) {
+        if (request != id || stage !in setOf(Stage.REQUEST, Stage.CONSENT)) return
+        core?.reject(request)
+        id = ""
+        stage = Stage.WAITING
     }
     fun control(enable: Boolean) {
         val next = enable && stage == Stage.SHARING && RemoteControlAccessibilityService.isRunning()
