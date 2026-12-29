@@ -115,6 +115,55 @@ func TestConfigPassword(t *testing.T) {
 		}
 	}
 }
+
+func TestStunSemanticsAcrossProviders(t *testing.T) {
+	gost, _ := os.ReadFile("../deploy/lead.example.json")
+	base := strings.ReplaceAll(string(gost), "REPLACE_WITH_PRIVATE_PASSWORD", "loopback-integration-pass")
+	v2 := strings.Replace(base, `"version": 1`, `"version": 2, "provider": "gost"`, 1)
+	for _, raw := range []string{base, v2, cfFixture(t)} {
+		for _, input := range []string{"missing", "[]", `["stun:stun.cloudflare.com:3478"]`, "null"} {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+				t.Fatal(err)
+			}
+			for key := range fields {
+				if strings.EqualFold(key, "stun") {
+					delete(fields, key)
+				}
+			}
+			if input != "missing" {
+				fields["stun"] = json.RawMessage(input)
+			}
+			encoded, _ := json.Marshal(fields)
+			parsed, err := parse(string(encoded))
+			if input == "null" {
+				if err == nil {
+					t.Fatal("null STUN list accepted")
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if input == "missing" {
+				want = 5
+			}
+			if input == "[]" {
+				want = 0
+			}
+			if len(parsed.Stun) != want {
+				t.Fatalf("%s: %v", input, parsed.Stun)
+			}
+			fields["stun"], _ = json.Marshal(parsed.Stun)
+			again, _ := json.Marshal(fields)
+			second, err := parse(string(again))
+			if err != nil || !slices.Equal(parsed.Stun, second.Stun) {
+				t.Fatal("parse changed explicit list")
+			}
+		}
+	}
+}
 func TestOrigin(t *testing.T) {
 	s, _ := fixture(t)
 	srv := httptest.NewServer(s.mainHandler())
