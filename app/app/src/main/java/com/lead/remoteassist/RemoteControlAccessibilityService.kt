@@ -21,6 +21,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) {
+            mainHandler.removeCallbacks(timeout)
+            active?.callback?.invoke(ControlResult.UNKNOWN)
+            active = null
             Lead.control(false)
             instance = null
         }
@@ -34,7 +37,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     private fun tapNormalized(x: Double, y: Double, durationMs: Long): Boolean {
         val (px, py) = toScreenPoint(x, y)
         val path = Path().apply { moveTo(px, py) }
-        return dispatch(path, durationMs.coerceIn(1L, 800L))
+        return dispatch(path, durationMs)
     }
 
     private fun swipeNormalized(
@@ -50,14 +53,14 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             moveTo(fromX, fromY)
             lineTo(toX, toY)
         }
-        return dispatch(path, durationMs.coerceIn(60L, 1500L))
+        return dispatch(path, durationMs)
     }
 
     private fun multiSwipeNormalized(strokes: List<PointerStroke>, durationMs: Long): Boolean {
-        if (strokes.isEmpty()) return false
+        if (strokes.isEmpty() || strokes.size > 5) return false
         val builder = GestureDescription.Builder()
-        val duration = durationMs.coerceIn(60L, 1500L)
-        for (stroke in strokes.take(5)) {
+        val duration = durationMs
+        for (stroke in strokes) {
             val (fromX, fromY) = toScreenPoint(stroke.startX, stroke.startY)
             val (toX, toY) = toScreenPoint(stroke.endX, stroke.endY)
             val path = Path().apply {
@@ -78,8 +81,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     private fun toScreenPoint(x: Double, y: Double): Pair<Float, Float> {
         val metrics = currentDisplayMetrics()
-        val px = (x.coerceIn(0.0, 1.0) * (metrics.widthPixels - 1)).roundToInt()
-        val py = (y.coerceIn(0.0, 1.0) * (metrics.heightPixels - 1)).roundToInt()
+        require(x.isFinite() && y.isFinite() && x in 0.0..1.0 && y in 0.0..1.0)
+        val px = (x * (metrics.widthPixels - 1)).roundToInt()
+        val py = (y * (metrics.heightPixels - 1)).roundToInt()
         return px.toFloat() to py.toFloat()
     }
 
@@ -100,17 +104,24 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     // dispatchGesture cancels any gesture still in progress, even from this service.
     private class Command(
         val run: RemoteControlAccessibilityService.() -> Boolean,
-        val callback: (Boolean) -> Unit,
+        val callback: (ControlResult) -> Unit,
+        val validAtSubmission: () -> Boolean,
         val session: String = Lead.id,
+        val epoch: String = Lead.controlEpoch,
         val queuedAt: Long = android.os.SystemClock.uptimeMillis(),
     )
 
     private val pending = ArrayDeque<Command>()
     private var active: Command? = null
-    private val timeout = Runnable { active?.let { finish(it, false) } }
+    private val timeout = Runnable {
+        active?.callback?.invoke(ControlResult.UNKNOWN)
+        // Keep the active command until Android supplies a terminal callback.
+        // New authorization cannot bypass an operation whose outcome is unknown.
+        Lead.control(false)
+    }
 
     private fun enqueue(command: Command) {
-        if (pending.size >= 4) return command.callback(false)
+        if (pending.size >= 4) return command.callback(ControlResult.REJECTED)
         pending.addLast(command)
         runNext()
     }
@@ -120,32 +131,35 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         val command = pending.removeFirstOrNull() ?: return
         active = command
         val valid = instance === this && Lead.allowed && !Lead.selfControlBlocked && !Lead.reconnecting &&
-            command.session == Lead.id && android.os.SystemClock.uptimeMillis() - command.queuedAt < 600
-        if (!valid || !runCatching { command.run(this) }.getOrDefault(false)) finish(command, false)
+            Lead.share?.acceptsControl == true &&
+            command.session == Lead.id && command.epoch == Lead.controlEpoch &&
+            android.os.SystemClock.uptimeMillis() - command.queuedAt < 600 && command.validAtSubmission()
+        if (!valid || !runCatching { command.run(this) }.getOrDefault(false)) finish(command, ControlResult.REJECTED)
     }
 
-    private fun finish(command: Command, ok: Boolean) {
+    private fun finish(command: Command, result: ControlResult) {
         if (active !== command) return
         mainHandler.removeCallbacks(timeout)
         active = null
-        command.callback(ok)
+        command.callback(result)
         runNext()
     }
 
     private fun dispatch(gesture: GestureDescription): Boolean {
         val command = active ?: return false
         val listener = object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription) = finish(command, true)
-            override fun onCancelled(gestureDescription: GestureDescription) = finish(command, false)
+            override fun onCompleted(gestureDescription: GestureDescription) = finish(command, ControlResult.COMPLETED)
+            override fun onCancelled(gestureDescription: GestureDescription) = finish(command, ControlResult.CANCELLED)
         }
         if (!dispatchGesture(gesture, listener, mainHandler)) return false
-        mainHandler.postDelayed(timeout, 2200)
+        val duration = (0 until gesture.strokeCount).maxOf { gesture.getStroke(it).startTime + gesture.getStroke(it).duration }
+        mainHandler.postDelayed(timeout, duration + 1000)
         return true
     }
 
     private fun global(action: Int): Boolean {
         val ok = performGlobalAction(action)
-        finish(active!!, ok)
+        finish(active!!, if (ok) ControlResult.COMPLETED else ControlResult.REJECTED)
         return true
     }
 
@@ -157,11 +171,11 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
         fun clearPending() {
             val queue = instance?.pending ?: return
-            while (queue.isNotEmpty()) queue.removeFirst().callback(false)
+            while (queue.isNotEmpty()) queue.removeFirst().callback(ControlResult.REJECTED)
         }
 
-        fun perform(action: String, payload: Map<String, Double>, durationMs: Long, callback: (Boolean) -> Unit) {
-            val service = instance ?: return callback(false)
+        internal fun perform(action: String, payload: Map<String, Double>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (ControlResult) -> Unit) {
+            val service = instance ?: return callback(ControlResult.REJECTED)
             service.enqueue(Command({
                 when (action) {
                     "back" -> global(GLOBAL_ACTION_BACK)
@@ -169,7 +183,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     "recents" -> global(GLOBAL_ACTION_RECENTS)
                     "tap", "longPress" -> tapNormalized(
                         payload.getValue("x"), payload.getValue("y"),
-                        if (action == "longPress") durationMs.coerceAtLeast(550L) else durationMs,
+                        durationMs,
                     )
                     "swipe" -> swipeNormalized(
                         payload.getValue("startX"), payload.getValue("startY"),
@@ -177,12 +191,12 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     )
                     else -> false
                 }
-            }, callback))
+            }, callback, validAtSubmission))
         }
 
-        fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, callback: (Boolean) -> Unit) {
-            val service = instance ?: return callback(false)
-            service.enqueue(Command({ multiSwipeNormalized(strokes, durationMs) }, callback))
+        internal fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (ControlResult) -> Unit) {
+            val service = instance ?: return callback(ControlResult.REJECTED)
+            service.enqueue(Command({ multiSwipeNormalized(strokes, durationMs) }, callback, validAtSubmission))
         }
     }
 

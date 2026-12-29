@@ -42,6 +42,9 @@ export function bindGestures(layer, getMedia, sendControl) {
     event.preventDefault()
     layer.setPointerCapture(event.pointerId)
     const pointer = {
+      mediaWidth: point.mediaWidth,
+      mediaHeight: point.mediaHeight,
+      mapping: point.mapping,
       x: point.x,
       y: point.y,
       startX: point.x,
@@ -58,6 +61,10 @@ export function bindGestures(layer, getMedia, sendControl) {
       longPressTimer = setTimeout(() => {
         const current = activePointers.get(longPressPointerId)
         if (!current || activePointers.size !== 1) return
+        const media = getMedia()
+        if (!media || (media.videoWidth || media.width) !== current.mediaWidth || (media.videoHeight || media.height) !== current.mediaHeight) return reset()
+        const point = videoPoint(event)
+        if (!point || point.mapping !== current.mapping) return reset()
         longPressSent = true
         sendControl({action: 'longPress', x: current.x, y: current.y, durationMs: 650})
       }, 650)
@@ -72,6 +79,7 @@ export function bindGestures(layer, getMedia, sendControl) {
     if (!pointer) return
     const point = videoPoint(event)
     if (!point) return
+    if (point.mapping !== pointer.mapping) return reset()
     event.preventDefault()
     if (Math.hypot(point.x-pointer.startX,point.y-pointer.startY) > 0.015) clearTimeout(longPressTimer)
     pointer.x = point.x
@@ -82,7 +90,8 @@ export function bindGestures(layer, getMedia, sendControl) {
     if (event.button !== undefined && event.button !== 0) return
     const pointer = activePointers.get(event.pointerId)
     if (!pointer) return
-    const point = videoPoint(event) || {x: pointer.x, y: pointer.y}
+    const point = videoPoint(event)
+    if (!point || point.mapping !== pointer.mapping) return reset()
     event.preventDefault()
     pointer.x = point.x
     pointer.y = point.y
@@ -129,7 +138,8 @@ export function bindGestures(layer, getMedia, sendControl) {
     if (pointers.length === 0 || longPressSent) return
 
     if (pointers.length > 1) {
-      const durationMs = Math.max(80, Math.min(900, Math.max(...pointers.map((pointer) => pointer.durationMs || 80))))
+      const longestDuration = Math.max(...pointers.map((pointer) => pointer.durationMs || 80))
+      const durationMs = Math.round(Math.max(80, Math.min(900, longestDuration)))
       sendControl({
         action: 'multiSwipe',
         durationMs,
@@ -149,7 +159,7 @@ export function bindGestures(layer, getMedia, sendControl) {
     const dx = endX - pointer.startX
     const dy = endY - pointer.startY
     const distance = Math.hypot(dx, dy)
-    const durationMs = Math.max(60, Math.min(900, pointer.durationMs || 80))
+    const durationMs = Math.round(Math.max(60, Math.min(900, pointer.durationMs || 80)))
     if (distance < 0.015 && durationMs < 550) {
       sendControl({action: 'tap', x: endX, y: endY, durationMs: 70})
       return
@@ -191,7 +201,10 @@ export function bindGestures(layer, getMedia, sendControl) {
     const x = (event.clientX - content.left) / content.width
     const y = (event.clientY - content.top) / content.height
     if (x < 0 || x > 1 || y < 0 || y > 1) return null
-    return {x: clamp(x), y: clamp(y)}
+    const mediaWidth = video.videoWidth || video.width
+    const mediaHeight = video.videoHeight || video.height
+    const mapping = [mediaWidth, mediaHeight, content.left, content.top, content.width, content.height].join('/')
+    return {x: clamp(x), y: clamp(y), mediaWidth, mediaHeight, mapping}
   }
 
   return {

@@ -9,6 +9,29 @@ export function unpack(buffer) {
 
 const avcConfig = {codec:'avc1.42E028', optimizeForLatency:true}
 
+export function frameAssembler() {
+  let frame, sequence, offset = 0
+  return buffer => {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength <= 12 || buffer.byteLength > 16384) throw Error('invalid fragment')
+    const header = new DataView(buffer)
+    const id = header.getUint32(0), length = header.getUint32(4), position = header.getUint32(8)
+    const payload = new Uint8Array(buffer, 12)
+    if (length <= 18 || length > 2 * 1024 * 1024 || position + payload.length > length) throw Error('invalid frame size')
+    if (position === 0) {
+      frame = new Uint8Array(length)
+      sequence = id
+      offset = 0
+    }
+    if (!frame || id !== sequence || length !== frame.length || position !== offset) throw Error('fragment gap')
+    frame.set(payload, offset)
+    offset += payload.length
+    if (offset !== length) return
+    const complete = frame.buffer
+    frame = undefined
+    return complete
+  }
+}
+
 async function supportsH264Relay() {
   // iOS can report AVC support and complete drawImage while the canvas
   // still shows the first frame. iPadOS desktop mode reports MacIntel.
@@ -23,6 +46,7 @@ async function supportsH264Relay() {
 
 export function mediaReceiver(canvas, signal, rendered) {
   let socket, decoder, size, timer, retry, generation = 0
+  let channel, channelMessage, channelClosed
   let pendingFrames = 0
   let jpegBusy = false, pendingJpeg, jpegOnly = false, jpegRetry = false
   const context = canvas.getContext('2d', { alpha: false })
@@ -50,13 +74,13 @@ export function mediaReceiver(canvas, signal, rendered) {
     decoder = null
     pendingFrames = 0
   }
-  function paint(frame, width, height, mode) {
+  function paint(frame, width, height, mode, timestamp) {
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width
       canvas.height = height
     }
     context.drawImage(frame, 0, 0, width, height)
-    rendered(mode)
+    rendered(mode, { timestamp, width, height })
   }
   async function paintJpeg(frame, epoch) {
     // WebKit may expose createImageBitmap but reject JPEG blobs.
@@ -66,7 +90,7 @@ export function mediaReceiver(canvas, signal, rendered) {
       image.src = url
       await image.decode()
       if (epoch !== generation) return
-      paint(image, frame.width, frame.height, 'JPEG')
+      paint(image, frame.width, frame.height, 'JPEG', frame.timestamp)
       jpegRetry = false
     } finally { URL.revokeObjectURL(url) }
   }
@@ -104,7 +128,7 @@ export function mediaReceiver(canvas, signal, rendered) {
         output(frame) {
           try {
             if (decoder !== active) return
-            paint(frame, frame.displayWidth, frame.displayHeight, 'H.264')
+            paint(frame, frame.displayWidth, frame.displayHeight, 'H.264', frame.timestamp)
             pendingFrames--
             stopWaiting()
             if (pendingFrames > 0) waitForFrame()
@@ -130,15 +154,44 @@ export function mediaReceiver(canvas, signal, rendered) {
     pendingJpeg = null
     stopWaiting()
     clearTimeout(retry)
+    if (channel) {
+      channel.removeEventListener('message', channelMessage)
+      channel.removeEventListener('close', channelClosed)
+      channel.removeEventListener('error', channelClosed)
+      channel = undefined
+    }
     if (socket) { socket.onclose = null; socket.close(); socket = null }
     release()
   }
-  return { close, async open({url, ticket}) {
+  return { close, async open({url, ticket, channel: directChannel}) {
     close()
     const epoch = generation
     const h264 = await supportsH264Relay()
     if (epoch !== generation) return
     if (!h264) fallback()
+    if (directChannel) {
+      channel = directChannel
+      const assemble = frameAssembler()
+      channel.binaryType = 'arraybuffer'
+      channelMessage = event => {
+        if (epoch !== generation) return
+        try {
+          const packet = assemble(event.data)
+          if (packet) receive(packet, epoch).catch(() => { if (epoch === generation) fallback() })
+        } catch { signal({type:'keyframe'}) }
+      }
+      channelClosed = () => {
+        if (epoch !== generation) return
+        close()
+        rendered(null)
+        signal({type:'direct-video-failed'})
+      }
+      channel.addEventListener('message', channelMessage)
+      channel.addEventListener('close', channelClosed)
+      channel.addEventListener('error', channelClosed)
+      if (channel.readyState !== 'open') channelClosed()
+      return
+    }
     socket = new WebSocket(url)
     socket.binaryType = 'arraybuffer'
     socket.onopen = () => {

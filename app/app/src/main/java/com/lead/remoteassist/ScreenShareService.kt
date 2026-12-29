@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.projection.MediaProjection
 import android.net.TrafficStats
 import android.os.Build
 import android.os.IBinder
@@ -31,7 +30,6 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
-import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
@@ -44,6 +42,15 @@ import kotlin.math.roundToInt
 
 class ScreenShareService : Service() {
     @Volatile private var sid = ""
+    @Volatile private var captureActive = false
+    internal val acceptsControl: Boolean get() = captureActive && Lead.share === this && sid == Lead.id
+
+    internal fun invalidateCapture() {
+        captureActive = false
+        screenCapturer?.halt()
+        releaseSafely("disable video track") { videoTrack?.setEnabled(false) }
+        releaseSafely("stop relay writes") { relaySink?.close() }
+    }
     private var relaySink: RelaySink? = null
     private var directSelected = false
     private var jpeg = false
@@ -53,17 +60,50 @@ class ScreenShareService : Service() {
     private val peers = mutableMapOf<String, PeerConnection>()
     private val senders = mutableMapOf<String, RtpSender>()
     private val controlChannels = mutableMapOf<String, DataChannel>()
+    private val videoChannels = mutableMapOf<String, TimestampedVideoChannel>()
+    private var directFrames = false
     private val iceServers = mutableListOf<PeerConnection.IceServer>()
     private var qualityProfile = QualityProfile.BALANCED
+    private val controlLedger = ControlLedger()
+    private val controlContexts = linkedMapOf<String, Long>()
+
+    private fun issueControlContext() {
+        if (!acceptsControl || !Lead.allowed || Lead.reconnecting) return
+        val context = java.util.UUID.randomUUID().toString()
+        controlContexts[context] = System.nanoTime() / 1_000_000 + 1000
+        if (controlContexts.size > 8) controlContexts.remove(controlContexts.keys.first())
+        sendJson(JSONObject().put("type", "control-context").put("contextId", context)
+            .put("phoneTimeMs", System.nanoTime() / 1_000_000.0).put("controlEpoch", Lead.controlEpoch))
+    }
 
     private var eglBase: EglBase? = null
     private var peerConnectionFactory: PeerConnectionFactory? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
-    private var screenCapturer: ScreenCapturerAndroid? = null
+    private var screenCapturer: ScreenCapture? = null
     private var captureWidth = 720
     private var captureHeight = 1280
+    private var geometryId = java.util.UUID.randomUUID().toString()
+    private var geometrySinceUs = System.nanoTime() / 1000
+    private var displayWidth = 0
+    private var displayHeight = 0
+    private var displayRotation = -1
+
+    @Suppress("DEPRECATION")
+    private fun rotation() = getSystemService(WindowManager::class.java).defaultDisplay.rotation
+
+    private fun updateGeometry(metrics: DisplayMetrics) {
+        val nextRotation = rotation()
+        if (displayWidth == metrics.widthPixels && displayHeight == metrics.heightPixels && displayRotation == nextRotation) return
+        displayWidth = metrics.widthPixels
+        displayHeight = metrics.heightPixels
+        displayRotation = nextRotation
+        geometryId = java.util.UUID.randomUUID().toString()
+        geometrySinceUs = System.nanoTime() / 1000
+        controlContexts.clear()
+        RemoteControlAccessibilityService.clearPending()
+    }
     private var videoStats: VideoStats? = null
 
     private inner class VideoStats : Runnable {
@@ -122,16 +162,20 @@ class ScreenShareService : Service() {
             return START_NOT_STICKY
         }
 
-        sid = intent?.getStringExtra("session") ?: ""
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        sid = intent.getStringExtra("session") ?: ""
         bridge = Lead.core
         if (sid.isBlank() || sid != Lead.id || Lead.stage != Stage.CONSENT || bridge?.approve(sid) != true) {
             stopSelf()
             return START_NOT_STICKY
         }
         Lead.share = this
+        captureActive = true
         Lead.stage = Stage.SHARING
         startForegroundCompat()
-        if (intent == null) return START_NOT_STICKY
         val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
         } else {
@@ -147,6 +191,7 @@ class ScreenShareService : Service() {
     }
 
     override fun onDestroy() {
+        invalidateCapture()
         stopStats()
         if (Lead.share === this) {
             Lead.share = null
@@ -154,19 +199,32 @@ class ScreenShareService : Service() {
         }
         stopRelay()
         peers.keys.toList().forEach(::removePeer)
-        runCatching { screenCapturer?.stopCapture() }
-        screenCapturer?.dispose()
-        videoTrack?.dispose()
-        videoSource?.dispose()
-        surfaceTextureHelper?.dispose()
-        peerConnectionFactory?.dispose()
-        eglBase?.release()
+        val capturer = screenCapturer
+        screenCapturer = null
+        releaseSafely("stop capture") { capturer?.stopCapture() }
+        val track = videoTrack
+        videoTrack = null
+        releaseSafely("video track") { track?.dispose() }
+        val source = videoSource
+        videoSource = null
+        releaseSafely("video source") { source?.dispose() }
+        val helper = surfaceTextureHelper
+        surfaceTextureHelper = null
+        releaseSafely("capture surface") { helper?.dispose() }
+        val factory = peerConnectionFactory
+        peerConnectionFactory = null
+        releaseSafely("peer factory") { factory?.dispose() }
+        val egl = eglBase
+        eglBase = null
+        releaseSafely("EGL") { egl?.release() }
+        Log.i(TAG, "Share cleanup completed")
         super.onDestroy()
     }
 
     private fun startWebRtc(resultData: Intent) {
         qualityProfile = QualityProfile.fromMode(Lead.quality)
         val metrics = currentDisplayMetrics()
+        updateGeometry(metrics)
         val (width, height) = targetSize(metrics.widthPixels, metrics.heightPixels, qualityProfile.maxLongEdge)
         captureWidth = width
         captureHeight = height
@@ -186,17 +244,14 @@ class ScreenShareService : Service() {
 
         surfaceTextureHelper = SurfaceTextureHelper.create("ScreenCaptureThread", eglBase!!.eglBaseContext)
         videoSource = peerConnectionFactory!!.createVideoSource(true)
-        screenCapturer = ScreenCapturerAndroid(
-            resultData,
-            object : MediaProjection.Callback() {
-                override fun onStop() {
-                    Log.i(TAG, "MediaProjection stopped")
-                    stopSelf()
-                }
-            },
-        )
-        screenCapturer!!.initialize(surfaceTextureHelper, this, videoSource!!.capturerObserver)
-        screenCapturer!!.startCapture(captureWidth, captureHeight, qualityProfile.frameRate)
+        screenCapturer = ScreenCapture(resultData) {
+            Log.i(TAG, "MediaProjection stopped")
+            invalidateCapture()
+            Lead.main.post { if (Lead.share === this@ScreenShareService) Lead.stop() }
+            stopSelf()
+        }
+        screenCapturer!!.initialize(requireNotNull(surfaceTextureHelper), this, videoSource!!.capturerObserver)
+        screenCapturer!!.startCapture(captureWidth, captureHeight)
         videoTrack = peerConnectionFactory!!.createVideoTrack(VIDEO_TRACK_ID, videoSource)
 
         updateIceServers(JSONArray(bridge!!.iceServers()))
@@ -217,8 +272,13 @@ class ScreenShareService : Service() {
     }
 
     private fun stopRelay() {
-        relaySink?.let { videoTrack?.removeSink(it); it.close() }
+        directFrames = false
+        val sink = relaySink
         relaySink = null
+        if (sink != null) {
+            releaseSafely("detach relay") { videoTrack?.removeSink(sink) }
+            releaseSafely("relay") { sink.close() }
+        }
         jpeg = false
     }
 
@@ -240,7 +300,9 @@ class ScreenShareService : Service() {
 
     private fun info() {
         sendJson(JSONObject().put("type","stream-info").put("width",captureWidth).put("height",captureHeight)
-            .put("forceRelay",Lead.forceRelay).put("qualityMode",qualityProfile.mode).put("controlEnabled",Lead.allowed))
+            .put("stateSynced", true)
+            .put("forceRelay",Lead.forceRelay).put("qualityMode",qualityProfile.mode).put("controlEnabled",Lead.allowed)
+            .put("controlEpoch", Lead.controlEpoch).put("geometryId", geometryId).put("geometrySinceUs", geometrySinceUs))
     }
 
     internal fun signal(data: JSONObject) {
@@ -250,11 +312,15 @@ class ScreenShareService : Service() {
         when (data.optString("type")) {
             "direct" -> if (peers.containsKey(sid)) {
                 directSelected = true
-                stopRelay()
+                if (data.optBoolean("frames") && directFrames) {
+                    senders[sid]?.setTrack(null, false)
+                } else stopRelay()
                 Lead.transport = "WebRTC 直连"
             }
+            "direct-frames" -> startDirectFrames()
             "relay-only" -> {
                 directSelected = false
+                if (directFrames) stopRelay()
                 removePeer(sid)
                 pendingIce.clear()
             }
@@ -274,6 +340,11 @@ class ScreenShareService : Service() {
             }
             "quality-mode" -> applyQualityProfile(QualityProfile.fromMode(data.optString("mode")))
             "control" -> handleRemoteControl(data,false)
+            "control-context-request" -> issueControlContext()
+            "input-reset" -> {
+                controlContexts.clear()
+                RemoteControlAccessibilityService.clearPending()
+            }
             "control-permission-request" -> if (Lead.allowed) Lead.control(true) else Lead.asking = true
             "keyframe" -> relaySink?.requestKey()
             "jpeg" -> { jpeg = true; relaySink?.useJpeg() }
@@ -283,7 +354,11 @@ class ScreenShareService : Service() {
     internal fun relay() {
         if (directSelected) return
         if (relaySink != null) { relaySink?.requestKey(); return }
-        val sink = RelaySink(eglBase!!.eglBaseContext, bridge!!, sid, surfaceTextureHelper!!)
+        val service = bridge ?: return
+        val viewer = sid
+        val sink = RelaySink(eglBase!!.eglBaseContext, viewer, surfaceTextureHelper!!) {
+            service.pushVideoFrame(viewer, it)
+        }
         relaySink = sink
         sink.profile(qualityProfile.frameRate,qualityProfile.maxBitrateBps)
         if (jpeg) sink.useJpeg()
@@ -293,55 +368,81 @@ class ScreenShareService : Service() {
         Lead.transport = "WSS 中继"
     }
 
+    private fun startDirectFrames() {
+        if (!acceptsControl || directFrames) return
+        val channel = videoChannels[sid] ?: return
+        val useJpeg = jpeg
+        stopRelay()
+        directFrames = true
+        val sink = RelaySink(eglBase!!.eglBaseContext, sid, surfaceTextureHelper!!, "WebRTC 直连", channel::send)
+        relaySink = sink
+        sink.profile(qualityProfile.frameRate, qualityProfile.maxBitrateBps)
+        if (useJpeg) sink.useJpeg()
+        videoTrack?.addSink(sink)
+        surfaceTextureHelper?.forceFrame()
+    }
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         if (screenCapturer != null) applyQualityProfile(qualityProfile)
     }
 
     private fun handleRemoteControl(data: JSONObject, fromDataChannel: Boolean) {
-        if (Lead.reconnecting || sid != Lead.id || Lead.share !== this) return
+        if (!acceptsControl || Lead.reconnecting) return
         val viewerId = data.optString("viewerId")
         val action = data.optString("action")
         val requestId = data.optLong("requestId")
-        fun done(ok: Boolean) {
-            sendControlAck(viewerId, requestId, action, ok, fromDataChannel)
+        val requestEpoch = data.optString("controlEpoch")
+        var record: ControlLedger.Record? = null
+        fun done(result: ControlResult) {
+            record?.result = result
+            sendControlAck(viewerId, requestId, requestEpoch, action, result, fromDataChannel)
         }
-        if (Lead.selfControlBlocked || !Lead.allowed || !RemoteControlAccessibilityService.isRunning()) return done(false)
-        if (action == "pointer") return
-        if (action == "multiSwipe") {
-            val pointers = data.optJSONArray("pointers") ?: JSONArray()
-            val strokes = mutableListOf<RemoteControlAccessibilityService.PointerStroke>()
-            for (index in 0 until minOf(5,pointers.length())) {
-                val pointer = pointers.optJSONObject(index) ?: continue
-                strokes += RemoteControlAccessibilityService.PointerStroke(
-                    startX = pointer.optDouble("startX"),
-                    startY = pointer.optDouble("startY"),
-                    endX = pointer.optDouble("endX"),
-                    endY = pointer.optDouble("endY"),
-                )
-            }
-            if (strokes.any { !it.startX.isFinite() || !it.startY.isFinite() || !it.endX.isFinite() || !it.endY.isFinite() }) return
-            RemoteControlAccessibilityService.performMultiSwipe(strokes, data.optLong("durationMs", 180L), ::done)
+        if (Lead.selfControlBlocked || !Lead.allowed || !RemoteControlAccessibilityService.isRunning()) return done(ControlResult.REJECTED)
+        if (data.optString("controlEpoch") != Lead.controlEpoch) return done(ControlResult.REJECTED)
+        val rawId = data.opt("requestId") as? Number ?: return done(ControlResult.REJECTED)
+        if (rawId.toDouble() != requestId.toDouble()) return done(ControlResult.REJECTED)
+        controlLedger.enter(sid + "/" + Lead.controlEpoch)
+        val payloadText = data.toString()
+        controlLedger.find(requestId)?.let { previous ->
+            if (previous.payload != payloadText) return done(ControlResult.REJECTED)
+            previous.result?.let { return done(it) }
             return
         }
-
-        val payload = mutableMapOf<String, Double>()
-        for (key in listOf("x", "y", "startX", "startY", "endX", "endY")) {
-            if (data.has(key)) {
-                val value = data.optDouble(key)
-                if (!value.isFinite()) return
-                payload[key] = value
-            }
+        record = controlLedger.claim(requestId, payloadText) ?: return done(ControlResult.REJECTED)
+        // The phone issues this lease before action creation. Its age conservatively
+        // includes both network directions, main-thread posting and execution waiting.
+        val expires = controlContexts[data.optString("contextId")] ?: return done(ControlResult.REJECTED)
+        val contextId = data.optString("contextId")
+        val issuedAt = expires - 1000
+        val frameAge = data.optDouble("frameAgeMs")
+        val frameTimeUs = data.optDouble("frameTimeUs")
+        val relayEvidence = data.optString("videoMode") in setOf("relay", "direct-frames")
+        val geometry = data.optString("geometryId")
+        val validAtSubmission = {
+            val now = System.nanoTime() / 1_000_000.0
+            val sourceAge = if (relayEvidence) now - frameTimeUs / 1000 else frameAge + now - issuedAt
+            val metrics = currentDisplayMetrics()
+            acceptsControl && now < expires && sourceAge.isFinite() && sourceAge >= 0 && sourceAge < 2000 &&
+                controlContexts[contextId] == expires && data.optString("videoMode") in setOf("direct", "relay", "direct-frames") &&
+                geometry == geometryId && now - sourceAge >= geometrySinceUs / 1000.0 &&
+                metrics.widthPixels == displayWidth && metrics.heightPixels == displayHeight && rotation() == displayRotation
         }
-        val durationMs = data.optLong("durationMs", 120L)
-
-        RemoteControlAccessibilityService.perform(action, payload, durationMs, ::done)
+        if (!validAtSubmission()) return done(ControlResult.REJECTED)
+        val input = controlInput(data) ?: return done(ControlResult.REJECTED)
+        if (input.action == "multiSwipe") {
+            RemoteControlAccessibilityService.performMultiSwipe(input.strokes, input.durationMs, validAtSubmission, ::done)
+        } else {
+            RemoteControlAccessibilityService.perform(input.action, input.payload, input.durationMs, validAtSubmission, ::done)
+        }
     }
 
-    private fun sendControlAck(viewerId: String, requestId: Long, action: String, ok: Boolean, preferDataChannel: Boolean) {
+    private fun sendControlAck(viewerId: String, requestId: Long, epoch: String, action: String, result: ControlResult, preferDataChannel: Boolean) {
         if (viewerId != sid || viewerId != Lead.id || Lead.reconnecting) return
         val message = when {
-            ok -> "ok"
+            result == ControlResult.COMPLETED -> "ok"
+            result == ControlResult.UNKNOWN -> "系统执行结果未知，请在手机重新授权"
+            epoch.isEmpty() -> "控制协议已更新，请刷新页面"
             !Lead.allowed -> "控制未授权"
             Lead.selfControlBlocked -> "手机已禁止远程操作 Lead"
             !RemoteControlAccessibilityService.isRunning() -> "无障碍服务未开启"
@@ -350,8 +451,10 @@ class ScreenShareService : Service() {
         val ack = JSONObject()
             .put("type", "control-ack")
             .put("requestId", requestId)
+            .put("controlEpoch", epoch)
             .put("action", action)
-            .put("ok", ok)
+            .put("ok", result == ControlResult.COMPLETED)
+            .put("result", result.name.lowercase())
             .put("message", message)
         if (preferDataChannel && sendDataChannel(viewerId, ack)) return
         sendJson(ack, viewerId)
@@ -457,12 +560,19 @@ class ScreenShareService : Service() {
     }
 
     private fun removePeer(viewerId: String) {
+        videoChannels.remove(viewerId)?.close()
         senders.remove(viewerId)
-        controlChannels.remove(viewerId)?.run { unregisterObserver(); close(); dispose() }
-        peers.remove(viewerId)?.dispose()
+        val channel = controlChannels.remove(viewerId)
+        releaseSafely("channel observer") { channel?.unregisterObserver() }
+        releaseSafely("close channel") { channel?.close() }
+        releaseSafely("dispose channel") { channel?.dispose() }
+        val peer = peers.remove(viewerId)
+        releaseSafely("peer") { peer?.dispose() }
     }
 
     private fun createControlChannel(viewerId: String, peerConnection: PeerConnection) {
+        val videoChannel = peerConnection.createDataChannel("video", DataChannel.Init())
+        if (videoChannel != null) videoChannels[viewerId] = TimestampedVideoChannel(videoChannel)
         val channel = peerConnection.createDataChannel("control", DataChannel.Init().apply {
             ordered = true
         }) ?: return
@@ -498,11 +608,12 @@ class ScreenShareService : Service() {
     private fun applyQualityProfile(profile: QualityProfile) {
         qualityProfile = profile
         val metrics = currentDisplayMetrics()
+        updateGeometry(metrics)
         val (width, height) = targetSize(metrics.widthPixels, metrics.heightPixels, profile.maxLongEdge)
         captureWidth = width
         captureHeight = height
         runCatching {
-            screenCapturer?.changeCaptureFormat(captureWidth, captureHeight, profile.frameRate)
+            screenCapturer?.changeCaptureFormat(captureWidth, captureHeight)
         }.onFailure {
             Log.e(TAG, "Change capture format failed: ${it.message}", it)
         }
@@ -530,6 +641,7 @@ class ScreenShareService : Service() {
         for (index in 0 until servers.length()) {
             val server = servers.getJSONObject(index)
             val urls = server.get("urls")
+            if (urls is JSONArray && urls.length() == 0) continue
             val builder = when (urls) {
                 is JSONArray -> PeerConnection.IceServer.builder((0 until urls.length()).map { urls.getString(it) })
                 else -> PeerConnection.IceServer.builder(urls.toString())

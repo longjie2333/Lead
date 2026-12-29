@@ -6,6 +6,7 @@ export const qualityOptions = { speed: '流畅', balanced: '均衡', quality: '�
 export const initialView = {
   visible: false,
   relay: false,
+  directCanvas: false,
   ended: false,
   reconnecting: false,
   status: '正在连接',
@@ -35,15 +36,28 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let socket
   let peerConnection
   let controlChannel
+  let videoChannel, directReceiver, timestampedRequested = false, directFramesStarted = false, directFrameDeadline
+  let missingCaptureSince
   let controlSequence = 0
-  let ackTimer
+  let controlEpoch = ''
+  let pendingControl = 0
+  const controlResults = new Map()
+  let controlContext
+  let frameEvidence
+  let geometryId = ''
+  let geometrySinceUs = Infinity
+  let geometryReceivedAt = Infinity
+  let streamWidth = 0, streamHeight = 0
+  let videoFrameCallback
+  const freshnessTimer = setInterval(checkFreshness, 100)
+  const contextTimer = setInterval(requestControlContext, 250)
   let preferSocketUntil = 0
   let iceServers = []
   let relayProvider = 'GOST'
   let statsTimer
   const gestures = bindGestures(layer, () => {
-    if (!view.visible || !view.controlEnabled) return null
-    return view.relay ? canvas : video
+    if (!view.visible || !view.controlEnabled || !freshFrame()) return null
+    return view.relay || view.directCanvas ? canvas : video
   }, sendControl)
 
   // Transport callbacks need the latest permissions synchronously. Publish a
@@ -110,6 +124,11 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function closeTransport() {
+    invalidateFrame()
+    controlContext = undefined
+    pendingControl = 0
+    controlSequence = 0
+    controlEpoch = ''
     preferSocketUntil = 0
     clearTimeout(responseTimer)
     clearTimeout(deadline)
@@ -122,9 +141,10 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     socket = undefined
     previous?.close()
     candidates = []
-    clearTimeout(ackTimer)
+    clearControlResults()
     update({
       relay: false,
+      directCanvas: false,
       visible: false,
       routeMode: '--',
       routeDetail: '--',
@@ -137,6 +157,14 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function cleanupPeer() {
+    clearTimeout(directFrameDeadline)
+    timestampedRequested = false
+    directFramesStarted = false
+    missingCaptureSince = undefined
+    videoChannel = undefined
+    directReceiver?.close()
+    if (videoFrameCallback !== undefined) video.cancelVideoFrameCallback?.(videoFrameCallback)
+    videoFrameCallback = undefined
     clearTimeout(disconnected)
     disconnected = null
     clearInterval(statsTimer)
@@ -180,14 +208,37 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     const ws = socket = new WebSocket('wss://' + location.host + '/ws')
     receiver = mediaReceiver(canvas, data => {
       if (ws === socket) signal(data)
-    }, mode => {
+    }, (mode, frame) => {
       if (ws !== socket || !view.relay) return
+      if (mode) frameEvidence = { mode: 'relay', timestamp: frame.timestamp, width: frame.width, height: frame.height, paintedAt: performance.now() }
+      else invalidateFrame()
       update({
         visible: !!mode,
         routeMode: mode ? relayProvider + ' WSS · ' + mode : '中继重连中',
         status: mode ? '正在协助' : '正在恢复画面',
         reconnecting: false,
       })
+    })
+    directReceiver = mediaReceiver(canvas, data => {
+      if (ws !== socket) return
+      if (data.type === 'direct-video-failed') finishOnRelay('直连视频通道中断')
+      else signal(data)
+    }, (mode, frame) => {
+      if (ws !== socket || !timestampedRequested || !peerConnection) return
+      if (!mode) return invalidateFrame()
+      if (!view.directCanvas) {
+        invalidateFrame()
+        clearTimeout(deadline)
+        clearTimeout(iceDeadline)
+        clearTimeout(directFrameDeadline)
+        receiver.close()
+        update({ relay: false, directCanvas: true, routeMode: 'WebRTC 直连', routeDetail: '--' })
+        signal({type:'direct', frames:true})
+        renderControlChannel()
+        updateStats()
+      }
+      frameEvidence = { mode: 'direct-frames', timestamp: frame.timestamp, width: frame.width, height: frame.height, paintedAt: performance.now() }
+      update({ visible: true, status: '正在协助', reconnecting: false })
     })
     if (resume) responseTimer = setTimeout(lostConnection, 15000)
     ws.onopen = () => {
@@ -211,7 +262,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     if (view.relay || view.ended) return
     clearTimeout(deadline)
     gestures.reset()
-    update({ visible: false, relay: true, status: '正在切换中继' })
+    update({ visible: false, relay: true, directCanvas: false, status: '正在切换中继' })
     if (directAllowed) update({ routeDetail: '协商中' })
     signal({type:'relay'})
   }
@@ -239,6 +290,9 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   async function handleSignal(data) {
+    if (data.type === 'control-context' && data.controlEpoch === controlEpoch) {
+      controlContext = { id: data.contextId, phoneTimeMs: data.phoneTimeMs, receivedAt: performance.now() }
+    }
     if (data.type === 'error') return shutdown(data.message)
     if (data.type === 'waiting') {
       resume = data.resume || ''
@@ -248,10 +302,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     if (data.type === 'config') {
       approved = true
       resume = data.resume || ''
-      reconnectUntil = 0
       saveResume()
-      clearTimeout(expiryTimer)
-      expiryTimer = undefined
       retryDelay = 1000
       pingTimer = setInterval(() => signal({type:'ping', time:performance.now()}), 2000)
       iceServers = data.iceServers
@@ -263,6 +314,22 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       iceDeadline = setTimeout(iceTimeout, 15000)
     }
     if (data.type === 'stream-info') {
+      if (data.stateSynced === true) {
+        reconnectUntil = 0
+        clearTimeout(expiryTimer)
+        expiryTimer = undefined
+        saveResume()
+      }
+      if (geometryId !== data.geometryId || streamWidth !== data.width || streamHeight !== data.height) {
+        invalidateFrame()
+        geometryReceivedAt = performance.now()
+      }
+      geometryId = data.geometryId || ''
+      geometrySinceUs = data.geometrySinceUs
+      streamWidth = data.width
+      streamHeight = data.height
+      if (controlEpoch !== data.controlEpoch) resetControlSequence()
+      controlEpoch = data.controlEpoch || ''
       if (data.qualityMode) setQualityMode(data.qualityMode, false)
       // Rotation and quality changes also send stream-info while the phone
       // is still displaying the permission prompt.
@@ -296,6 +363,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     }
     if (!view.relay && data.type === 'route') renderRoute(data.localType,data.remoteType)
     if (data.type === 'control-permission-status') {
+      if (controlEpoch !== data.controlEpoch) resetControlSequence()
+      controlEpoch = data.controlEpoch || ''
       updateControlPermission(data.enabled)
       update({ controlStatus: data.message || (data.enabled ? '控制权限已开启' : '未授权') })
       return
@@ -313,7 +382,16 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   async function acceptOffer(sdp) {
     const pc = peerConnection = new RTCPeerConnection({iceServers})
     peerConnection.addEventListener('datachannel', (event) => {
-      if (pc !== peerConnection || event.channel.label !== 'control') return
+      if (pc !== peerConnection) return
+      if (event.channel.label === 'video') {
+        videoChannel = event.channel
+        videoChannel.addEventListener('open', () => {
+          if (pc === peerConnection && timestampedRequested) startDirectFrames(pc)
+        })
+        if (videoChannel.readyState === 'open' && timestampedRequested) startDirectFrames(pc)
+        return
+      }
+      if (event.channel.label !== 'control') return
       controlChannel = event.channel
       controlChannel.addEventListener('open', renderControlChannel)
       controlChannel.addEventListener('close', renderControlChannel)
@@ -328,6 +406,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       if (pc !== peerConnection) return
       video.srcObject = event.streams[0] || new MediaStream([event.track])
       video.play().catch(() => { if (pc === peerConnection) finishOnRelay('播放失败') })
+      watchVideoFrames(pc)
     })
 
     peerConnection.addEventListener('icecandidate', (event) => {
@@ -360,6 +439,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function firstFrame() {
+    if (timestampedRequested) return
     if (!peerConnection || view.ended || !video.videoWidth || video.readyState < 2) return
     clearTimeout(deadline)
     clearTimeout(iceDeadline)
@@ -372,6 +452,89 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       updateStats()
     }
     update({ visible: true, status: '正在协助', reconnecting: false })
+  }
+
+  function watchVideoFrames(pc) {
+    if (!video.requestVideoFrameCallback) return requestDirectFrames(pc)
+    videoFrameCallback = video.requestVideoFrameCallback((now, metadata) => {
+      videoFrameCallback = undefined
+      if (pc !== peerConnection || view.ended) return
+      firstFrame()
+      if (!Number.isFinite(metadata.captureTime)) {
+        missingCaptureSince ??= performance.now()
+        invalidateFrame()
+        if (performance.now() - missingCaptureSince >= 2000) return requestDirectFrames(pc)
+        watchVideoFrames(pc)
+        return
+      }
+      missingCaptureSince = undefined
+      if (metadata.captureTime >= geometryReceivedAt && matchesGeometry(metadata.width, metadata.height)) {
+        frameEvidence = { mode: 'direct', capturedAt: metadata.captureTime, width: metadata.width, height: metadata.height, paintedAt: performance.now() }
+      } else invalidateFrame()
+      watchVideoFrames(pc)
+    })
+  }
+
+  function requestDirectFrames(pc) {
+    if (pc !== peerConnection || timestampedRequested) return
+    timestampedRequested = true
+    invalidateFrame()
+    directFrameDeadline = setTimeout(() => {
+      if (pc === peerConnection) finishOnRelay('直连视频通道无首帧')
+    }, 15000)
+    if (videoChannel?.readyState === 'open') startDirectFrames(pc)
+  }
+
+  async function startDirectFrames(pc) {
+    if (directFramesStarted) return
+    directFramesStarted = true
+    await directReceiver.open({channel:videoChannel})
+    if (pc === peerConnection && timestampedRequested) signal({type:'direct-frames'})
+  }
+
+  function freshFrame() {
+    if (!frameEvidence || !geometryId || document.visibilityState === 'hidden') return false
+    if (!matchesGeometry(frameEvidence.width, frameEvidence.height)) return false
+    const now = performance.now()
+    if (now - frameEvidence.paintedAt >= 2000) return false
+    if (frameEvidence.mode === 'direct') {
+      const age = now - frameEvidence.capturedAt
+      return age >= 0 && age < 2000
+    }
+    if (!controlContext || !Number.isFinite(controlContext.phoneTimeMs)) return false
+    if (frameEvidence.timestamp < geometrySinceUs) return false
+    const age = now - controlContext.receivedAt + controlContext.phoneTimeMs - frameEvidence.timestamp / 1000
+    return age < 2000
+  }
+
+  function matchesGeometry(width, height) {
+    if (!(width > 0 && height > 0 && streamWidth > 0 && streamHeight > 0)) return false
+    // Scaling can round each edge to an even pixel while preserving the mapping.
+    return Math.abs(width * streamHeight - height * streamWidth) <= 2 * Math.max(width, height, streamWidth, streamHeight)
+  }
+
+  function invalidateFrame() {
+    if (frameEvidence) {
+      signal({ type: 'input-reset' })
+      controlContext = undefined
+    }
+    frameEvidence = undefined
+    gestures.reset()
+  }
+
+  function checkFreshness() {
+    if (frameEvidence && !freshFrame()) {
+      invalidateFrame()
+      update({ controlStatus: '画面已过期，等待新画面' })
+    }
+  }
+
+  function visibilityChanged() {
+    invalidateFrame()
+  }
+
+  function videoUnavailable() {
+    if (!timestampedRequested) invalidateFrame()
   }
 
   async function updateStats() {
@@ -403,36 +566,70 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function sendControl(command) {
-    if (!view.controlEnabled || !view.visible || socket?.readyState !== WebSocket.OPEN) return
+    if (!view.controlEnabled || !view.visible || !controlEpoch || socket?.readyState !== WebSocket.OPEN) return
+    if (pendingControl) return
+    if (!freshFrame()) return
+    if (!controlContext || performance.now() - controlContext.receivedAt >= 1000) return
     const requestId = ++controlSequence
-    const message = JSON.stringify({type: 'control', requestId, ...command})
-    let sentDirect = false
-    if (!view.relay && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
-      && performance.now() >= preferSocketUntil && controlChannel.bufferedAmount < 8192) {
-      try {
-        controlChannel.send(message)
-        sentDirect = true
-      } catch { preferSocketUntil = performance.now() + 5000 }
+    pendingControl = requestId
+    const result = { requestId, epoch: controlEpoch, action: command.action, result: 'pending' }
+    controlResults.set(requestId, result)
+    if (controlResults.size > 64) controlResults.delete(controlResults.keys().next().value)
+    const frameAgeMs = frameEvidence.mode === 'direct' ? performance.now() - frameEvidence.capturedAt : undefined
+    const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch, contextId: controlContext.id,
+      geometryId, videoMode: frameEvidence.mode, frameAgeMs, frameTimeUs: frameEvidence.timestamp})
+    const sentDirect = !view.relay && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
+      && performance.now() >= preferSocketUntil && controlChannel.bufferedAmount < 8192
+    try {
+      if (sentDirect) controlChannel.send(message)
+      else socket.send(message)
+    } catch {
+      result.result = 'unknown'
+      preferSocketUntil = performance.now() + 5000
+      gestures.reset()
+      update({ controlStatus: '操作未确认' })
+      return
     }
-    if (!sentDirect) socket.send(message)
     update({ controlChannelLabel: sentDirect ? 'DataChannel' : 'WebSocket', controlStatus: '等待确认' })
-    clearTimeout(ackTimer)
-    ackTimer = setTimeout(() => {
+    result.timer = setTimeout(() => {
       // A late ACK can mean the action already ran. Only switch subsequent commands.
       if (sentDirect) preferSocketUntil = performance.now() + 5000
+      result.result = 'unknown'
+      gestures.reset()
       update({ controlStatus: '操作未确认' })
     }, 2000 + (command.durationMs || 0))
   }
 
   function renderControlAck(data) {
-    if (!view.controlEnabled || (data.requestId && data.requestId !== controlSequence)) return
-    clearTimeout(ackTimer)
+    if (!Number.isSafeInteger(data.requestId) || data.requestId <= 0 || data.controlEpoch !== controlEpoch) return
+    const result = controlResults.get(data.requestId)
+    if (!result || result.epoch !== data.controlEpoch || result.action !== data.action) return
+    if (!['pending', 'unknown'].includes(result.result)) return
+    if (!['completed', 'cancelled', 'rejected', 'unknown'].includes(data.result)) return
+    if (data.ok !== (data.result === 'completed')) return
+    clearTimeout(result.timer)
+    result.result = data.result
+    if (data.result !== 'unknown' && pendingControl === data.requestId) pendingControl = 0
+    if (data.result === 'unknown') gestures.reset()
     update({ controlStatus: data.ok ? controlActionLabel(data.action) : data.message })
   }
 
   function renderControlChannel() {
     const ready = !view.relay && controlChannel?.readyState === 'open'
     update({ controlChannelLabel: ready ? 'DataChannel' : 'WebSocket' })
+  }
+
+  function resetControlSequence() {
+    controlContext = undefined
+    pendingControl = 0
+    controlSequence = 0
+    clearControlResults()
+    gestures.reset()
+  }
+
+  function clearControlResults() {
+    for (const result of controlResults.values()) clearTimeout(result.timer)
+    controlResults.clear()
   }
 
   function controlActionLabel(action) {
@@ -475,11 +672,22 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function updateControlPermission(enabled) {
+    if (enabled && (!controlEpoch || !geometryId)) {
+      update({ controlEnabled: false, controlPending: false, controlStatus: '控制协议已更新，请更新手机应用并刷新页面' })
+      gestures.reset()
+      return
+    }
     update({ controlEnabled: Boolean(enabled), controlPending: false })
     if (!enabled) {
-      clearTimeout(ackTimer)
+      clearControlResults()
+      pendingControl = 0
       gestures.reset()
     }
+    if (enabled) requestControlContext()
+  }
+
+  function requestControlContext() {
+    if (view.controlEnabled && !view.ended) signal({ type: 'control-context-request' })
   }
 
   try {
@@ -488,6 +696,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   } catch {}
   video.addEventListener('playing', firstFrame)
   video.addEventListener('loadeddata', firstFrame)
+  for (const event of ['stalled', 'waiting', 'emptied', 'pause', 'error']) video.addEventListener(event, videoUnavailable)
+  document.addEventListener('visibilitychange', visibilityChanged)
   window.addEventListener('pagehide', leavePage)
   window.addEventListener('online', retryOnline)
   restoreOnReload()
@@ -498,6 +708,10 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     setQualityMode,
     requestControlPermission,
     dispose() {
+      clearInterval(contextTimer)
+      clearInterval(freshnessTimer)
+      document.removeEventListener('visibilitychange', visibilityChanged)
+      for (const event of ['stalled', 'waiting', 'emptied', 'pause', 'error']) video.removeEventListener(event, videoUnavailable)
       window.removeEventListener('pagehide', leavePage)
       window.removeEventListener('online', retryOnline)
       video.removeEventListener('playing', firstFrame)

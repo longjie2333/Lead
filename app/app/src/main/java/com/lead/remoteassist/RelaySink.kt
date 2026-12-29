@@ -25,8 +25,10 @@ import java.util.concurrent.atomic.AtomicLong
 internal const val VIDEO_STATS_TAG = "LeadVideo"
 
 /** Attach only during fallback. At most one retained texture crosses onto this thread. */
-internal class RelaySink(private val shared: EglBase.Context, private val bridge: mobile.Service,
-                         private val session: String, private val capture: SurfaceTextureHelper) : VideoSink {
+internal class RelaySink(private val shared: EglBase.Context,
+                         private val session: String, private val capture: SurfaceTextureHelper,
+                         private val jpegTransport: String = "JPEG 中继",
+                         private val sendFrame: (ByteArray) -> Boolean) : VideoSink {
     private val thread = HandlerThread("LeadEncoder").apply { start() }
     private val worker = Handler(thread.looper)
     private val busy = AtomicBoolean()
@@ -54,6 +56,9 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
     private val limited = AtomicLong()
     private var submitted = 0L
     private var encoded = 0L
+    private var pendingOutputs = 0
+    private var pollDelayMs = 6L
+    private var lastSubmitNs = 0L
     private var keys = 0L
     private var keyBytes = 0L
     private var deltaBytes = 0L
@@ -94,7 +99,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         fps = 8
         releaseCodec()
         refresh.run()
-        Lead.main.post { if (!closed && Lead.id == session) Lead.transport = "JPEG 中继" }
+        Lead.main.post { if (!closed && Lead.id == session) Lead.transport = jpegTransport }
     }
     private fun sync() {
         if (codec != null) syncRequests++
@@ -160,13 +165,26 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         drawer!!.drawFrame(frame,gl!!,null,0,0,width,height)
         egl!!.swapBuffers(frame.timestampNs)
         submitted++
+        pendingOutputs++
+        lastSubmitNs = System.nanoTime()
+        pollDelayMs = 6
         worker.removeCallbacks(poll)
         worker.postDelayed(poll,6)
     }
     private val poll = object : Runnable {
         override fun run() {
             if (closed || codec == null) return
-            try { drain(); worker.postDelayed(this,15) } catch (_: Exception) { fallback() }
+            try {
+                val before = encoded
+                drain()
+                if (pendingOutputs == 0) return
+                if (System.nanoTime() - lastSubmitNs >= 2_000_000_000L) {
+                    fallback()
+                    return
+                }
+                pollDelayMs = if (encoded > before) 6 else minOf(200, pollDelayMs * 2)
+                worker.postDelayed(this, pollDelayMs)
+            } catch (_: Exception) { fallback() }
         }
     }
     private fun drain() {
@@ -186,6 +204,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
                 val data = ByteArray(info.size)
                 encoder.getOutputBuffer(index)!!.get(data)
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) { headers = data; continue }
+                pendingOutputs = maxOf(0, pendingOutputs - 1)
                 encoded++
                 if (key) {
                     keys++
@@ -238,9 +257,10 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         }
     }
     private fun send(kind: Int,key: Boolean,pts: Long,w: Int,h: Int,data: ByteArray): Boolean {
+        if (closed || session != Lead.id) return false
         val packet = ByteBuffer.allocate(18+data.size).put(kind.toByte()).put(if (key) 1.toByte() else 0.toByte())
             .putInt(sequence++).putLong(pts).putShort(w.toShort()).putShort(h.toShort()).put(data)
-        val sent = bridge.pushVideoFrame(session,packet.array())
+        val sent = sendFrame(packet.array())
         if (!sent) pushFailed++
         if (!sent || ++successes >= fps*3) {
             successes = 0
@@ -252,16 +272,36 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
     }
     private fun releaseCodec() {
         worker.removeCallbacks(poll)
-        runCatching { drawer?.release() }; drawer = null
-        runCatching { gl?.release() }; gl = null
-        runCatching { egl?.release() }; egl = null
-        surface?.release(); surface = null
-        runCatching { codec?.stop() }
-        runCatching { codec?.release() }; codec = null
+        val oldDrawer = drawer
+        drawer = null
+        releaseSafely("frame drawer") { oldDrawer?.release() }
+        val oldGl = gl
+        gl = null
+        releaseSafely("GL drawer") { oldGl?.release() }
+        val oldEgl = egl
+        egl = null
+        releaseSafely("encoder EGL") { oldEgl?.release() }
+        val oldSurface = surface
+        surface = null
+        releaseSafely("encoder surface") { oldSurface?.release() }
+        val encoder = codec
+        codec = null
+        releaseSafely("stop codec") { encoder?.stop() }
+        releaseSafely("release codec") { encoder?.release() }
         headers = byteArrayOf()
+        pendingOutputs = 0
     }
+    @Synchronized
     fun close() {
+        if (closed) return
         closed = true
-        worker.post { releaseCodec(); thread.quitSafely() }
+        worker.removeCallbacks(refresh)
+        worker.removeCallbacks(poll)
+        if (!worker.post {
+            try { releaseCodec() } finally {
+                thread.quitSafely()
+                Log.i(VIDEO_STATS_TAG, "Encoder cleanup completed")
+            }
+        }) Log.e(VIDEO_STATS_TAG, "Encoder cleanup could not be scheduled")
     }
 }

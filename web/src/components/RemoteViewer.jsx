@@ -56,7 +56,7 @@ function Session({ token, onReturn }) {
         <canvas
           ref={canvas}
           aria-label="手机屏幕"
-          hidden={!view.relay}
+          hidden={!view.relay && !view.directCanvas}
           className="absolute inset-0 size-full object-contain"
         />
         <div

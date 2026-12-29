@@ -1,4 +1,79 @@
-# Lead 1.0.0-beta.1 验证报告
+# Lead 验证记录
+
+## R03 滑动拒绝与录屏闪黑修复验证
+
+代码提交为 2f78b07 和 b3f16c5，分支为 review/architecture-safety-fixes。版本沿用 1.0.0-beta.7，versionCode 为 10000207。构建顺序为 Web、三 ABI Go Mobile AAR、签名 Release APK 和 Debug APK。
+
+| 检查 | 结果与证据范围 |
+| --- | --- |
+| 回归复现 | 新增单指/多指测试在修复前分别得到 237.375 和 283.625 毫秒并失败，修复后通过 |
+| Web | Vite 生产构建及 16 项模块回归通过，覆盖滑动时长取整及边界、点击/长按/滚轮、静止超期/旧帧拒绝/新帧恢复 |
+| 浏览器 | 12 组真实 Edge 集成通过，原生直连及时间戳直连新增实际鼠标拖动，检查控制 DataChannel 上的整数时长、视频模式和几何 |
+| Go | go test -count=3 ./... 及 go vet ./... 通过，三 ABI AAR 重建成功 |
+| Android 单元测试 | Debug/Release 各 20 项通过，新增浏览器手势整数时长及多指轨迹被实际参数解析器接受的回归 |
+| 录屏产物 | Debug/Release 的 ScreenCapture 字节码均无 setSurface、postDelayed 和 refresh，保留 VirtualDisplay.resize |
+| Android Lint | Debug/Release 均为 0 错误、8 警告 |
+| APK 与资源 | assembleRelease/assembleDebug 通过，AAR 三 ABI、Debug 三 ABI 和 Release 两 ABI 的 libgojni.so 均含当前 Web 资源 index-6gRKjjzN.js |
+| 发布校验 | 使用本地已有发布签名，apksigner verify 及 zipalign -c -P 16 4 通过，核对版本号与 versionCode |
+
+Release APK 位于 app/app/build/outputs/apk/release/LeadRemoteAssist-1.0.0-beta.7.apk，大小为 73,546,782 字节，SHA-256 为 aa7fbe54f4e312588955f26cfaa37bbe1b2e0798a93fd10e180d1e197da4ea4e，同目录已生成 .sha256 文件。Debug APK 位于 app/app/build/outputs/apk/debug/LeadRemoteAssist-1.0.0-beta.7.apk。
+
+本轮通过持续绑定 Surface 移除周期性录屏输出中断。设备静止且停止产出新帧时，两秒源画面期限后控制暂停，新采集帧呈现并获得有效租约后恢复。浏览器集成使用真实 Edge 和 WebRTC，手机信令、编码输入及执行回执由测试替身提供。adb devices 无连接设备，真实黑屏消失、静止采集、旋转及无障碍执行尚待设备验收。C02 · P1 继续按用户要求暂缓。
+
+## R02 直连兼容性修复验证
+
+源代码提交为 91350db，分支为 review/architecture-safety-fixes，版本沿用 1.0.0-beta.7。构建遵循 Web → Go Mobile AAR → APK 的资源链路。
+
+| 检查 | 结果与证据范围 |
+| --- | --- |
+| Web | Vite 构建与 12 项原模块回归通过，新增时间元数据短暂/持续缺失、直连帧源时间、分片边界/超限/缺片、过期/隐藏/旧几何拒绝 |
+| 浏览器 | 真实 Edge 的 12 组集成通过，新增原始采集元数据缺失时的 H.264/JPEG 直传、缺少帧回调、晚直连升级及视频通道关闭恢复；操作通过独立控制 DataChannel |
+| Go | go test -count=3 ./... 与 go vet ./... 通过，增加 direct-frames 信令的授权及会话归属回归 |
+| Android 单元测试 | Debug/Release 各 19 项通过，其中新增三项视频分片边界及大小校验测试 |
+| Android Lint | Debug/Release 均为 0 错误、8 警告 |
+| 资源链路 | 三 ABI AAR、Debug APK 的三个 Go 库及 Release APK 的两个 Go 库均包含当前 Web 资源 index-Df8TW0jD.js |
+| 打包 | assembleRelease 与 assembleDebug 通过，Release 使用本地已有发布签名，apksigner verify 与 zipalign -c -P 16 4 通过 |
+
+Release APK 位于 app/app/build/outputs/apk/release/LeadRemoteAssist-1.0.0-beta.7.apk，大小为 73,546,782 字节，SHA-256 为 f2e75824b790d2410be09146fe0ede96b9f08da55301b7be0c3d6810d2b5c892，同目录保存 .sha256 校验文件。Debug APK 位于 app/app/build/outputs/apk/debug/LeadRemoteAssist-1.0.0-beta.7.apk。
+
+本轮浏览器兼容路径使用真实 WebRTC DataChannel、SCTP 分片和 H.264/JPEG 解码，手机信令和编码输入由测试替身提供。Android 分片测试运行在 JVM。adb devices 无连接设备，Android 实际采集/编码、设备间网络延迟、功耗及耐久仍待真机验证。C02 · P1 继续按用户要求暂缓。
+
+## R01 审查修复验证
+
+本轮源代码位于 review/architecture-safety-fixes 分支，功能版本沿用 1.0.0-beta.7。工具链使用 Go 1.27.5、Node 24.22.2、JDK 17、Gradle 8.14.3、Android SDK 36 和 NDK 28.2.13676358。详细发现与修复状态见 [审查报告](review-report.md)。
+
+| 检查 | 结果与证据范围 |
+| --- | --- |
+| Web 构建 | Vite build 通过 |
+| Web 原模块回归 | control.mjs 的 8 项通过，覆盖许可/租约、双通道串行、未知/异常发送、隐藏/冻结、缓存帧、几何及部分恢复 |
+| 浏览器集成 | Edge 的 9 组场景通过，覆盖邀请、直连、晚直连升级、缺少采集时间回退、iPhone/iPad 标识下的 JPEG、H.264、重连和固定期限 |
+| Go | go test -count=10 ./... 与 go vet ./... 通过，覆盖新增恢复和 v1/v2 双 provider STUN 回归；外部 GOST 场景按现有条件跳过 |
+| Go Mobile | 三 ABI 的 AAR 重新绑定成功，每个 libgojni.so 均核对含当前构建的 Web 资源名 |
+| Android 单元测试 | Debug 与 Release 各 16 项通过，包括去重/缺序/淘汰、动作参数范围/整数时长/全部多指轨迹、UTF-8/BOM/大小、三次 HTTPS 跳转、降级拒绝、解压上限及真实 30 秒慢正文预算 |
+| Android 构建 | assembleDebug 通过，使用本轮 AAR |
+| Android Lint | Debug 与 Release 均为 0 错误、8 警告，涉及版本可更新、ChromeOS ABI 和既有资源/代码建议 |
+
+浏览器测试使用真实 Edge WebRTC、DataChannel 与像素解码，信令/媒体服务器由 Playwright 模拟。直连能力场景为本机合成视频显式提供受控 captureTime，另一个场景保留浏览器实际元数据，验证缺失时切换中继。iPhone/iPad 场景为标识及能力替身。Android 单元测试使用 JVM，下载测试使用内存 HTTPS 连接。
+
+本轮可重复执行的入口如下。
+
+```powershell
+npm.cmd run build --prefix web
+node --experimental-vm-modules --test web/tests/control.mjs
+node web/tests/browser.mjs
+go -C core test -count=10 ./...
+go -C core vet ./...
+```
+
+浏览器测试依赖和 BROWSER_BIN、FFMPEG_BIN、NODE_PATH 按下文配置。Android 验证在重新构建 AAR 后，从 app 目录执行以下任务。
+
+```powershell
+.\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:lintRelease
+```
+
+adb devices 当前为空。系统录屏授权/撤销、虚拟显示静止刷新、无障碍实际提交/取消/接管、完整真实隧道、签名发布、平台时限、50 次启停和两小时耐久仍按评审计划第 8 层验收。C02 · P1 按用户要求暂缓。
+
+## 1.0.0-beta.1 历史验证报告
 
 ## 共享授权与断线重连回归
 

@@ -72,8 +72,9 @@ func TestStunDefaults(t *testing.T) {
 	custom := []string{"stun:private.example.com:3478", "stun:stun.cloudflare.com:3478"}
 	for _, tc := range []struct{ input, expected []string }{
 		{nil, want},
-		{[]string{"stun:stun.cloudflare.com:3478"}, want},
-		{[]string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}, want},
+		{[]string{}, []string{}},
+		{[]string{"stun:stun.cloudflare.com:3478"}, []string{"stun:stun.cloudflare.com:3478"}},
+		{[]string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}, []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}},
 		{custom, custom},
 	} {
 		cfg.Stun = tc.input
@@ -81,9 +82,18 @@ func TestStunDefaults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if tc.input == nil {
+			var fields map[string]json.RawMessage
+			json.Unmarshal(raw, &fields)
+			delete(fields, "Stun")
+			raw, _ = json.Marshal(fields)
+		}
 		parsed, err := parse(string(raw))
 		if err != nil || !slices.Equal(parsed.Stun, tc.expected) {
 			t.Fatalf("input %v: got %v, %v", tc.input, parsed.Stun, err)
+		}
+		if len(tc.expected) == 0 && (&Service{cfg: parsed}).IceServers() != "[]" {
+			t.Fatal("disabled STUN produced an empty urls object")
 		}
 	}
 }
@@ -102,6 +112,55 @@ func TestConfigPassword(t *testing.T) {
 			}
 		} else if err == nil || !strings.Contains(err.Error(), "16–255") {
 			t.Fatalf("%d bytes: expected password length error, got %v", n, err)
+		}
+	}
+}
+
+func TestStunSemanticsAcrossProviders(t *testing.T) {
+	gost, _ := os.ReadFile("../deploy/lead.example.json")
+	base := strings.ReplaceAll(string(gost), "REPLACE_WITH_PRIVATE_PASSWORD", "loopback-integration-pass")
+	v2 := strings.Replace(base, `"version": 1`, `"version": 2, "provider": "gost"`, 1)
+	for _, raw := range []string{base, v2, cfFixture(t)} {
+		for _, input := range []string{"missing", "[]", `["stun:stun.cloudflare.com:3478"]`, "null"} {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+				t.Fatal(err)
+			}
+			for key := range fields {
+				if strings.EqualFold(key, "stun") {
+					delete(fields, key)
+				}
+			}
+			if input != "missing" {
+				fields["stun"] = json.RawMessage(input)
+			}
+			encoded, _ := json.Marshal(fields)
+			parsed, err := parse(string(encoded))
+			if input == "null" {
+				if err == nil {
+					t.Fatal("null STUN list accepted")
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if input == "missing" {
+				want = 5
+			}
+			if input == "[]" {
+				want = 0
+			}
+			if len(parsed.Stun) != want {
+				t.Fatalf("%s: %v", input, parsed.Stun)
+			}
+			fields["stun"], _ = json.Marshal(parsed.Stun)
+			again, _ := json.Marshal(fields)
+			second, err := parse(string(again))
+			if err != nil || !slices.Equal(parsed.Stun, second.Stun) {
+				t.Fatal("parse changed explicit list")
+			}
 		}
 	}
 }
@@ -140,6 +199,7 @@ func TestSession(t *testing.T) {
 	id := es.wait(t, "request")
 	expect(t, connect(s.token, ""), "error")
 	a.WriteJSON(map[string]string{"type": "control"})
+	a.WriteJSON(map[string]string{"type": "direct-frames"})
 	time.Sleep(50 * time.Millisecond)
 	if len(es) != 0 {
 		t.Fatal("premature control")
@@ -153,6 +213,12 @@ func TestSession(t *testing.T) {
 		t.Fatal("invalid approval")
 	}
 	expect(t, b, "config")
+	if err := b.WriteJSON(map[string]string{"type": "direct-frames"}); err != nil {
+		t.Fatal(err)
+	}
+	if es.wait(t, "signal") != id2 {
+		t.Fatal("direct video request lost session ownership")
+	}
 	s.Stop()
 	if _, _, e := b.ReadMessage(); !websocket.IsCloseError(e, 4000) {
 		t.Fatal("session not revoked")
@@ -187,6 +253,8 @@ func TestResume(t *testing.T) {
 	if newID == id {
 		t.Fatal("reused transport id")
 	}
+	s.SendSignal(newID, `{"type":"stream-info","stateSynced":true}`)
+	expect(t, second, "stream-info")
 	s.SendSignal(id, `{"type":"stale"}`)
 	second.WriteJSON(map[string]string{"type": "ping"})
 	expect(t, second, "pong")
@@ -204,6 +272,64 @@ func expect(t *testing.T, c *websocket.Conn, kind string) map[string]any {
 		t.Fatalf("want %s got %v %v", kind, m["type"], e)
 	}
 	return m
+}
+
+func TestResumeDeadlineRequiresPhoneSync(t *testing.T) {
+	s, es := fixture(t)
+	s.grace = 3 * time.Second
+	connect := signaling(t, s)
+	first := connect(s.token, "")
+	key := expect(t, first, "waiting")["resume"].(string)
+	id := es.wait(t, "request")
+	s.Approve(id)
+	expect(t, first, "config")
+	first.Close()
+	es.wait(t, "paused")
+	until := func() time.Time {
+		t.Helper()
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+			s.mu.Lock()
+			p := s.current
+			ready := p != nil && p.timer != nil
+			var value time.Time
+			if ready {
+				value = p.until
+			}
+			s.mu.Unlock()
+			if ready {
+				return value
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("missing recovery deadline")
+		return time.Time{}
+	}
+	original := until()
+	second := connect(s.token, key)
+	expect(t, second, "config")
+	newID := es.wait(t, "resumed")
+	if !until().Equal(original) {
+		t.Fatal("config extended deadline")
+	}
+	if _, _, err := connect(s.token, key).ReadMessage(); !websocket.IsCloseError(err, 4001) {
+		t.Fatal("replaced live recovery candidate")
+	}
+	second.Close()
+	es.wait(t, "paused")
+	if !until().Equal(original) {
+		t.Fatal("partial recovery extended deadline")
+	}
+	third := connect(s.token, key)
+	expect(t, third, "config")
+	newID = es.wait(t, "resumed")
+	s.SendSignal(newID, `{"type":"stream-info","stateSynced":true}`)
+	expect(t, third, "stream-info")
+	s.mu.Lock()
+	committed := s.current.until.IsZero() && s.current.timer == nil
+	s.mu.Unlock()
+	if !committed {
+		t.Fatal("phone synchronization did not commit recovery")
+	}
 }
 
 func TestRelayResync(t *testing.T) {

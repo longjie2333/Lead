@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,7 +38,13 @@ type config struct {
 }
 
 func parse(raw string) (config, error) {
-	var c config
+	c := config{Stun: []string{
+		"stun:stun.hitv.com:3478",
+		"stun:stun.miwifi.com:3478",
+		"stun:stun.chat.bilibili.com:3478",
+		"stun:stun.cloudflare.com:3478",
+		"stun:stun.l.google.com:19302",
+	}}
 	bad := errors.New("配置格式或隧道参数无效")
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -68,17 +73,9 @@ func parse(raw string) (config, error) {
 			return c, errors.New("Cloudflare 入口须使用不带端口的 HTTPS 域名")
 		}
 	}
-	// Upgrade the two previously shipped templates in memory, preserving custom lists.
-	const cloudflare = "stun:stun.cloudflare.com:3478"
-	const google = "stun:stun.l.google.com:19302"
-	if len(c.Stun) == 0 || slices.Equal(c.Stun, []string{cloudflare}) || slices.Equal(c.Stun, []string{cloudflare, google}) {
-		c.Stun = []string{
-			"stun:stun.hitv.com:3478",
-			"stun:stun.miwifi.com:3478",
-			"stun:stun.chat.bilibili.com:3478",
-			cloudflare,
-			google,
-		}
+	// Only an absent field inherits defaults. Explicit lists survive every parse.
+	if c.Stun == nil {
+		return c, bad
 	}
 	for _, s := range c.Stun {
 		if !strings.HasPrefix(s, "stun:") || len(s) <= 5 || strings.ContainsAny(s, " @/?#") {

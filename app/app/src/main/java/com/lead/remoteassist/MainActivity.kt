@@ -68,9 +68,9 @@ class MainActivity : ComponentActivity() {
                             .putExtra("session", pending)
                             .putExtra(ScreenShareService.EXTRA_RESULT_DATA, result.data)
                         runCatching { ContextCompat.startForegroundService(app, intent) }
-                            .onFailure { Lead.stop() }
+                            .onFailure { Lead.cancelRequest(pending) }
                     } else {
-                        Lead.stop()
+                        Lead.cancelRequest(pending)
                     }
                 }
                 pending = ""

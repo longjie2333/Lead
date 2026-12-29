@@ -87,6 +87,8 @@ internal object Lead {
     val selfControlBlocked: Boolean get() = inApp && currentConfig?.blockSelfControl == true
     var stage by mutableStateOf(Stage.IDLE)
     var allowed by mutableStateOf(false)
+    var controlEpoch = java.util.UUID.randomUUID().toString()
+        private set
     var asking by mutableStateOf(false)
     var enablingForRequest = false
     var reconnecting by mutableStateOf(false)
@@ -98,7 +100,7 @@ internal object Lead {
     var generation = 0
     @Volatile var id = ""
     @Volatile var core: mobile.Service? = null
-    var share: ScreenShareService? = null
+    var share by mutableStateOf<ScreenShareService?>(null)
     fun applyBlockOverride(enabled: Boolean) {
         sessionConfig = sessionConfig?.copy(blockOverride = enabled)
         if (selfControlBlocked) RemoteControlAccessibilityService.clearPending()
@@ -106,6 +108,7 @@ internal object Lead {
     fun start() {
         val settings = config ?: return
         if (stage != Stage.IDLE || share != null || importing || ConfigStore.resetting) return
+        if (ConfigStore.probing) { status = "正在验证配置，请稍候"; return }
         val run = ++generation
         sessionConfig = settings
         stage = Stage.CONNECTING
@@ -132,25 +135,36 @@ internal object Lead {
             }
             "request" -> { id = sid; stage = Stage.REQUEST }
             "closed" -> if (sid == id) {
-                if (stage == Stage.SHARING || stage == Stage.CONSENT) stop()
-                else { id = ""; stage = Stage.WAITING }
+                if (stage == Stage.SHARING) stop()
+                else cancelRequest(sid)
             }
             "signal" -> if (sid == id && !reconnecting) runCatching { share?.signal(JSONObject(body)) }
             "media" -> if (sid == id && !reconnecting) share?.relay()
         }
     }
+    fun cancelRequest(request: String) {
+        if (request != id || stage !in setOf(Stage.REQUEST, Stage.CONSENT)) return
+        core?.reject(request)
+        id = ""
+        stage = Stage.WAITING
+    }
     fun control(enable: Boolean) {
-        allowed = enable && stage == Stage.SHARING && RemoteControlAccessibilityService.isRunning()
+        val next = enable && stage == Stage.SHARING && RemoteControlAccessibilityService.isRunning()
+        if (next != allowed) controlEpoch = java.util.UUID.randomUUID().toString()
+        allowed = next
         if (!allowed) RemoteControlAccessibilityService.clearPending()
         enablingForRequest = false
         asking = false
-        core?.sendSignal(id,JSONObject().put("type","control-permission-status").put("enabled",allowed).toString())
+        core?.sendSignal(id,JSONObject().put("type","control-permission-status").put("enabled",allowed)
+            .put("controlEpoch", controlEpoch).toString())
     }
     fun stop() {
+        share?.invalidateCapture()
         generation++
         reconnecting = false
         enablingForRequest = false
         allowed = false
+        controlEpoch = java.util.UUID.randomUUID().toString()
         asking = false
         id = ""
         RemoteControlAccessibilityService.clearPending()
@@ -160,6 +174,6 @@ internal object Lead {
         val previous = core
         core = null
         share?.stopSelf()
-        previous?.stop()
+        releaseSafely("native service") { previous?.stop() }
     }
 }

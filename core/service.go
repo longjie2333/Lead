@@ -211,7 +211,7 @@ func (s *Service) signal(w http.ResponseWriter, r *http.Request) {
 			reject(c, "协助已结束")
 			return
 		}
-		if prev.timer == nil {
+		if prev.ctx.Err() == nil || prev.timer == nil {
 			// The phone may still be waiting for the previous socket's pong.
 			s.mu.Unlock()
 			c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4001, "retry"), time.Now().Add(time.Second))
@@ -223,6 +223,8 @@ func (s *Service) signal(w http.ResponseWriter, r *http.Request) {
 	p := &session{id: secret(), resume: auth.Resume, conn: c, out: make(chan []byte, 64), ctx: ctx, cancel: cancel}
 	s.current = p
 	if prev != nil {
+		p.until = prev.until
+		s.scheduleExpiry(p)
 		s.activate(p)
 	} else {
 		p.resume = secret()
@@ -253,13 +255,13 @@ func (s *Service) signal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Lock()
-		ok := s.current == p && p.active && ctx.Err() == nil
+		ok := s.current == p && p.active && p.until.IsZero() && ctx.Err() == nil
 		s.mu.Unlock()
 		if !ok {
 			continue
 		}
 		switch m.Type {
-		case "answer", "candidate", "quality-mode", "control-permission-request", "control", "keyframe", "jpeg", "relay-only":
+		case "answer", "candidate", "quality-mode", "control-permission-request", "control-context-request", "input-reset", "control", "keyframe", "jpeg", "relay-only", "direct-frames":
 			s.cb.Event("signal", p.id, string(data))
 		case "direct":
 			s.stopRelay(p)
@@ -293,10 +295,21 @@ func (s *Service) disconnect(p *session) {
 	if s.current != p || s.ctx.Err() != nil {
 		return
 	}
-	p.until = time.Now().Add(s.grace)
-	p.timer = time.AfterFunc(s.grace, func() {
+	if p.until.IsZero() {
+		p.until = time.Now().Add(s.grace)
+	}
+	s.scheduleExpiry(p)
+}
+
+// Called with mu held. Candidate connections inherit the original outage budget.
+func (s *Service) scheduleExpiry(p *session) {
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+	deadline := p.until
+	p.timer = time.AfterFunc(time.Until(deadline), func() {
 		s.mu.Lock()
-		if s.current != p || s.ctx.Err() != nil {
+		if s.current != p || s.ctx.Err() != nil || !p.until.Equal(deadline) {
 			s.mu.Unlock()
 			return
 		}
@@ -340,6 +353,9 @@ func (s *Service) Approve(id string) bool {
 
 // IceServers supplies the same validated configuration to Android and the browser.
 func (s *Service) IceServers() string {
+	if len(s.cfg.Stun) == 0 {
+		return "[]"
+	}
 	b, _ := json.Marshal([]any{map[string]any{"urls": s.cfg.Stun}})
 	return string(b)
 }
@@ -362,8 +378,23 @@ func (s *Service) SendSignal(id, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p := s.current; p != nil && p.id == id && p.ctx.Err() == nil {
+		var state struct {
+			Type        string
+			StateSynced bool
+		}
+		json.Unmarshal([]byte(body), &state)
+		if !p.until.IsZero() && !time.Now().Before(p.until) {
+			return
+		}
 		select {
 		case p.out <- []byte(body):
+			if state.Type == "stream-info" && state.StateSynced {
+				if p.timer != nil {
+					p.timer.Stop()
+				}
+				p.timer = nil
+				p.until = time.Time{}
+			}
 		default:
 			p.cancel()
 		}
