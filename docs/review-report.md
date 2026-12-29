@@ -15,6 +15,10 @@
 
 验证完成后重建 Web、三 ABI Go Mobile AAR 和签名 APK，核对嵌入资源、签名与 16 KiB 对齐，并在收尾文档记录结果和产物摘要。
 
+### R03 C12 修复记录
+
+已移除 ScreenCapture 的周期刷新任务，以及尺寸变化时的 Surface 断开/重挂接。采集、撤销和清理继续沿用现有所有权及源时间。13 项 Web 回归通过，新增静止超期暂停、旧采集回调继续拒绝、新源帧及租约到达后恢复输入的场景。Debug Kotlin 编译通过，javap 检查确认 ScreenCapture 产物没有 setSurface、postDelayed 或 refresh，保留 VirtualDisplay.resize。设备闪黑、静止采集和旋转行为仍待真机验证。
+
 ## R02 直连兼容性回归审查
 
 用户报告可直连的浏览器因缺少采集时间被切换到中继。本轮定位到 C12 修复中的 watchVideoFrames 将可选的 captureTime 当作直连准入条件，缺失后关闭 PeerConnection。此前直连集成测试人为提供该字段，真实元数据用例则断言切中继，遗漏了普通浏览器保持直连的目标。

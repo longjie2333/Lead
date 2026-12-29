@@ -13,7 +13,7 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 
-/** Owns one projection and one surface. Refresh asks the compositor for new output. */
+/** Keeps one projection and its output surface attached until capture stops. */
 internal class ScreenCapture(private val permission: Intent, private val stopped: () -> Unit) : VideoSink {
     private lateinit var helper: SurfaceTextureHelper
     private lateinit var observer: CapturerObserver
@@ -28,20 +28,7 @@ internal class ScreenCapture(private val permission: Intent, private val stopped
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             running = false
-            helper.handler.removeCallbacks(refresh)
             stopped()
-        }
-    }
-    private val refresh = object : Runnable {
-        override fun run() {
-            if (!running) return
-            // forceFrame only repeats the old texture and preserves its timestamp.
-            // Reattaching the owned surface asks for a compositor-produced buffer.
-            releaseSafely("refresh capture output") {
-                display?.surface = null
-                display?.surface = surface
-            }
-            helper.handler.postDelayed(this, 750)
         }
     }
 
@@ -65,7 +52,6 @@ internal class ScreenCapture(private val permission: Intent, private val stopped
         running = true
         observer.onCapturerStarted(true)
         helper.startListening(this)
-        helper.handler.postDelayed(refresh, 750)
     }
 
     fun changeCaptureFormat(width: Int, height: Int) {
@@ -73,8 +59,6 @@ internal class ScreenCapture(private val permission: Intent, private val stopped
             if (!running) return@post
             helper.setTextureSize(width, height)
             display?.resize(width, height, 400)
-            display?.surface = null
-            display?.surface = surface
         }
     }
 
@@ -86,7 +70,6 @@ internal class ScreenCapture(private val permission: Intent, private val stopped
 
     fun halt() {
         running = false
-        if (::helper.isInitialized) helper.handler.removeCallbacks(refresh)
     }
 
     fun stopCapture() {

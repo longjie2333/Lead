@@ -282,6 +282,26 @@ function fragment(packet, offset = 0, length = packet.byteLength - offset, seque
   return buffer
 }
 
+test('C12 idle native capture pauses input and resumes only with a fresh source frame', async () => {
+  const f = await fixture()
+  await f.ready()
+  await f.tick(2100)
+  await f.lease()
+  f.session.sendControl({action:'home'})
+  assert.equal(f.controls().length, 0)
+  f.frame({captureTime:10000})
+  f.session.sendControl({action:'home'})
+  assert.equal(f.controls().length, 0)
+  assert.equal(f.view.visible, true)
+  assert(!f.sockets[0].sent.some(message => ['direct-frames', 'relay-only', 'relay'].includes(message.type)))
+  f.frame()
+  await f.lease()
+  f.session.sendControl({action:'home'})
+  assert.equal(f.controls().length, 1)
+  assert.equal(f.controls()[0].videoMode, 'direct')
+  f.session.dispose()
+})
+
 test('C12 transiently missing capture metadata preserves the native video route', async () => {
   const f = await fixture()
   await f.ready()
