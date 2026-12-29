@@ -607,6 +607,11 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function updateControlPermission(enabled) {
+    if (enabled && (!controlEpoch || !geometryId)) {
+      update({ controlEnabled: false, controlPending: false, controlStatus: '控制协议已更新，请更新手机应用并刷新页面' })
+      gestures.reset()
+      return
+    }
     update({ controlEnabled: Boolean(enabled), controlPending: false })
     if (!enabled) {
       clearControlResults()
