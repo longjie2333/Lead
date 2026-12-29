@@ -1,8 +1,10 @@
 package com.lead.remoteassist
 
+internal enum class ControlResult { COMPLETED, CANCELLED, REJECTED, UNKNOWN }
+
 /** Main-thread owned. Eviction retains the high-water mark so old IDs stay spent. */
 internal class ControlLedger {
-    internal class Record(val payload: String, var result: Boolean? = null)
+    internal class Record(val payload: String, var result: ControlResult? = null)
     private var scope = ""
     private var highest = 0L
     private var ordered = true

@@ -100,7 +100,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     // dispatchGesture cancels any gesture still in progress, even from this service.
     private class Command(
         val run: RemoteControlAccessibilityService.() -> Boolean,
-        val callback: (Boolean) -> Unit,
+        val callback: (ControlResult) -> Unit,
         val validAtSubmission: () -> Boolean,
         val session: String = Lead.id,
         val epoch: String = Lead.controlEpoch,
@@ -109,10 +109,15 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     private val pending = ArrayDeque<Command>()
     private var active: Command? = null
-    private val timeout = Runnable { active?.let { finish(it, false) } }
+    private val timeout = Runnable {
+        active?.callback?.invoke(ControlResult.UNKNOWN)
+        // Keep the active command until Android supplies a terminal callback.
+        // New authorization cannot bypass an operation whose outcome is unknown.
+        Lead.control(false)
+    }
 
     private fun enqueue(command: Command) {
-        if (pending.size >= 4) return command.callback(false)
+        if (pending.size >= 4) return command.callback(ControlResult.REJECTED)
         pending.addLast(command)
         runNext()
     }
@@ -125,31 +130,32 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             Lead.share?.acceptsControl == true &&
             command.session == Lead.id && command.epoch == Lead.controlEpoch &&
             android.os.SystemClock.uptimeMillis() - command.queuedAt < 600 && command.validAtSubmission()
-        if (!valid || !runCatching { command.run(this) }.getOrDefault(false)) finish(command, false)
+        if (!valid || !runCatching { command.run(this) }.getOrDefault(false)) finish(command, ControlResult.REJECTED)
     }
 
-    private fun finish(command: Command, ok: Boolean) {
+    private fun finish(command: Command, result: ControlResult) {
         if (active !== command) return
         mainHandler.removeCallbacks(timeout)
         active = null
-        command.callback(ok)
+        command.callback(result)
         runNext()
     }
 
     private fun dispatch(gesture: GestureDescription): Boolean {
         val command = active ?: return false
         val listener = object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription) = finish(command, true)
-            override fun onCancelled(gestureDescription: GestureDescription) = finish(command, false)
+            override fun onCompleted(gestureDescription: GestureDescription) = finish(command, ControlResult.COMPLETED)
+            override fun onCancelled(gestureDescription: GestureDescription) = finish(command, ControlResult.CANCELLED)
         }
         if (!dispatchGesture(gesture, listener, mainHandler)) return false
-        mainHandler.postDelayed(timeout, 2200)
+        val duration = (0 until gesture.strokeCount).maxOf { gesture.getStroke(it).startTime + gesture.getStroke(it).duration }
+        mainHandler.postDelayed(timeout, duration + 1000)
         return true
     }
 
     private fun global(action: Int): Boolean {
         val ok = performGlobalAction(action)
-        finish(active!!, ok)
+        finish(active!!, if (ok) ControlResult.COMPLETED else ControlResult.REJECTED)
         return true
     }
 
@@ -161,11 +167,11 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
         fun clearPending() {
             val queue = instance?.pending ?: return
-            while (queue.isNotEmpty()) queue.removeFirst().callback(false)
+            while (queue.isNotEmpty()) queue.removeFirst().callback(ControlResult.REJECTED)
         }
 
-        fun perform(action: String, payload: Map<String, Double>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (Boolean) -> Unit) {
-            val service = instance ?: return callback(false)
+        fun perform(action: String, payload: Map<String, Double>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (ControlResult) -> Unit) {
+            val service = instance ?: return callback(ControlResult.REJECTED)
             service.enqueue(Command({
                 when (action) {
                     "back" -> global(GLOBAL_ACTION_BACK)
@@ -184,8 +190,8 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             }, callback, validAtSubmission))
         }
 
-        fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (Boolean) -> Unit) {
-            val service = instance ?: return callback(false)
+        fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (ControlResult) -> Unit) {
+            val service = instance ?: return callback(ControlResult.REJECTED)
             service.enqueue(Command({ multiSwipeNormalized(strokes, durationMs) }, callback, validAtSubmission))
         }
     }

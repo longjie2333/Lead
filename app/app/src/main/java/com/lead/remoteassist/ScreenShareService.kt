@@ -350,26 +350,27 @@ class ScreenShareService : Service() {
         val viewerId = data.optString("viewerId")
         val action = data.optString("action")
         val requestId = data.optLong("requestId")
+        val requestEpoch = data.optString("controlEpoch")
         var record: ControlLedger.Record? = null
-        fun done(ok: Boolean) {
-            record?.result = ok
-            sendControlAck(viewerId, requestId, action, ok, fromDataChannel)
+        fun done(result: ControlResult) {
+            record?.result = result
+            sendControlAck(viewerId, requestId, requestEpoch, action, result, fromDataChannel)
         }
-        if (Lead.selfControlBlocked || !Lead.allowed || !RemoteControlAccessibilityService.isRunning()) return done(false)
-        if (data.optString("controlEpoch") != Lead.controlEpoch) return done(false)
-        val rawId = data.opt("requestId") as? Number ?: return done(false)
-        if (rawId.toDouble() != requestId.toDouble()) return done(false)
+        if (Lead.selfControlBlocked || !Lead.allowed || !RemoteControlAccessibilityService.isRunning()) return done(ControlResult.REJECTED)
+        if (data.optString("controlEpoch") != Lead.controlEpoch) return done(ControlResult.REJECTED)
+        val rawId = data.opt("requestId") as? Number ?: return done(ControlResult.REJECTED)
+        if (rawId.toDouble() != requestId.toDouble()) return done(ControlResult.REJECTED)
         controlLedger.enter(sid + "/" + Lead.controlEpoch)
         val payloadText = data.toString()
         controlLedger.find(requestId)?.let { previous ->
-            if (previous.payload != payloadText) return done(false)
+            if (previous.payload != payloadText) return done(ControlResult.REJECTED)
             previous.result?.let { return done(it) }
             return
         }
-        record = controlLedger.claim(requestId, payloadText) ?: return done(false)
+        record = controlLedger.claim(requestId, payloadText) ?: return done(ControlResult.REJECTED)
         // The phone issues this lease before action creation. Its age conservatively
         // includes both network directions, main-thread posting and execution waiting.
-        val expires = controlContexts[data.optString("contextId")] ?: return done(false)
+        val expires = controlContexts[data.optString("contextId")] ?: return done(ControlResult.REJECTED)
         val issuedAt = expires - 1000
         val frameAge = data.optDouble("frameAgeMs")
         val frameTimeUs = data.optDouble("frameTimeUs")
@@ -383,7 +384,7 @@ class ScreenShareService : Service() {
                 geometry == geometryId && now - sourceAge >= geometrySinceUs / 1000.0 &&
                 metrics.widthPixels == displayWidth && metrics.heightPixels == displayHeight && rotation() == displayRotation
         }
-        if (!validAtSubmission()) return done(false)
+        if (!validAtSubmission()) return done(ControlResult.REJECTED)
         if (action == "pointer") return
         if (action == "multiSwipe") {
             val pointers = data.optJSONArray("pointers") ?: JSONArray()
@@ -415,10 +416,11 @@ class ScreenShareService : Service() {
         RemoteControlAccessibilityService.perform(action, payload, durationMs, validAtSubmission, ::done)
     }
 
-    private fun sendControlAck(viewerId: String, requestId: Long, action: String, ok: Boolean, preferDataChannel: Boolean) {
+    private fun sendControlAck(viewerId: String, requestId: Long, epoch: String, action: String, result: ControlResult, preferDataChannel: Boolean) {
         if (viewerId != sid || viewerId != Lead.id || Lead.reconnecting) return
         val message = when {
-            ok -> "ok"
+            result == ControlResult.COMPLETED -> "ok"
+            result == ControlResult.UNKNOWN -> "系统执行结果未知，请在手机重新授权"
             !Lead.allowed -> "控制未授权"
             Lead.selfControlBlocked -> "手机已禁止远程操作 Lead"
             !RemoteControlAccessibilityService.isRunning() -> "无障碍服务未开启"
@@ -427,9 +429,10 @@ class ScreenShareService : Service() {
         val ack = JSONObject()
             .put("type", "control-ack")
             .put("requestId", requestId)
-            .put("controlEpoch", Lead.controlEpoch)
+            .put("controlEpoch", epoch)
             .put("action", action)
-            .put("ok", ok)
+            .put("ok", result == ControlResult.COMPLETED)
+            .put("result", result.name.lowercase())
             .put("message", message)
         if (preferDataChannel && sendDataChannel(viewerId, ack)) return
         sendJson(ack, viewerId)
