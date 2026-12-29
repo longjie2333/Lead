@@ -117,13 +117,11 @@ internal object ConfigStore {
                 probing = true
                 try {
                     failure = "新配置验证失败，已保留当前配置"
-                    val candidate = withContext(Dispatchers.IO) {
-                        original.copy(raw = raw).also { Mobile.probe(raw) }
-                    }
+                    withContext(Dispatchers.IO) { Mobile.probe(raw) }
                     failure = "保存配置失败"
                     check(Lead.stage == Stage.IDLE)
                     val updated = save(app, generation) { latest ->
-                        if (latest === original) candidate else latest?.copy(raw = raw)
+                        latest?.copy(raw = raw, blockOverride = latest.blockSelfControl)
                     }
                     if (updated) "配置已更新" else null
                 } finally {
