@@ -378,6 +378,7 @@ class ScreenShareService : Service() {
         val ack = JSONObject()
             .put("type", "control-ack")
             .put("requestId", requestId)
+            .put("controlEpoch", Lead.controlEpoch)
             .put("action", action)
             .put("ok", ok)
             .put("message", message)

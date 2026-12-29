@@ -5,12 +5,14 @@ internal class ControlLedger {
     internal class Record(val payload: String, var result: Boolean? = null)
     private var scope = ""
     private var highest = 0L
+    private var ordered = true
     private val records = linkedMapOf<Long, Record>()
 
     fun enter(scope: String) {
         if (this.scope == scope) return
         this.scope = scope
         highest = 0
+        ordered = true
         records.clear()
     }
 
@@ -18,6 +20,10 @@ internal class ControlLedger {
 
     fun claim(id: Long, payload: String): Record? {
         if (id !in 1..9_007_199_254_740_991L || id <= highest) return null
+        if (!ordered || id != highest + 1) {
+            ordered = false
+            return null
+        }
         highest = id
         val record = Record(payload)
         records[id] = record

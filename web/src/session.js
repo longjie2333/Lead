@@ -37,6 +37,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let controlChannel
   let controlSequence = 0
   let controlEpoch = ''
+  let pendingControl = 0
   let ackTimer
   let preferSocketUntil = 0
   let iceServers = []
@@ -111,6 +112,9 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function closeTransport() {
+    pendingControl = 0
+    controlSequence = 0
+    controlEpoch = ''
     preferSocketUntil = 0
     clearTimeout(responseTimer)
     clearTimeout(deadline)
@@ -264,6 +268,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       iceDeadline = setTimeout(iceTimeout, 15000)
     }
     if (data.type === 'stream-info') {
+      if (controlEpoch !== data.controlEpoch) resetControlSequence()
       controlEpoch = data.controlEpoch || ''
       if (data.qualityMode) setQualityMode(data.qualityMode, false)
       // Rotation and quality changes also send stream-info while the phone
@@ -298,7 +303,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     }
     if (!view.relay && data.type === 'route') renderRoute(data.localType,data.remoteType)
     if (data.type === 'control-permission-status') {
-      if (controlEpoch !== data.controlEpoch) gestures.reset()
+      if (controlEpoch !== data.controlEpoch) resetControlSequence()
       controlEpoch = data.controlEpoch || ''
       updateControlPermission(data.enabled)
       update({ controlStatus: data.message || (data.enabled ? '控制权限已开启' : '未授权') })
@@ -408,7 +413,9 @@ export function startSession(token, { video, canvas, layer }, onChange) {
 
   function sendControl(command) {
     if (!view.controlEnabled || !view.visible || !controlEpoch || socket?.readyState !== WebSocket.OPEN) return
+    if (pendingControl) return
     const requestId = ++controlSequence
+    pendingControl = requestId
     const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch})
     let sentDirect = false
     if (!view.relay && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
@@ -429,7 +436,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function renderControlAck(data) {
-    if (!view.controlEnabled || (data.requestId && data.requestId !== controlSequence)) return
+    if (!view.controlEnabled || data.controlEpoch !== controlEpoch || data.requestId !== pendingControl) return
+    pendingControl = 0
     clearTimeout(ackTimer)
     update({ controlStatus: data.ok ? controlActionLabel(data.action) : data.message })
   }
@@ -437,6 +445,13 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   function renderControlChannel() {
     const ready = !view.relay && controlChannel?.readyState === 'open'
     update({ controlChannelLabel: ready ? 'DataChannel' : 'WebSocket' })
+  }
+
+  function resetControlSequence() {
+    pendingControl = 0
+    controlSequence = 0
+    clearTimeout(ackTimer)
+    gestures.reset()
   }
 
   function controlActionLabel(action) {
