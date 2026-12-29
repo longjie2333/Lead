@@ -343,6 +343,10 @@ class ScreenShareService : Service() {
             "quality-mode" -> applyQualityProfile(QualityProfile.fromMode(data.optString("mode")))
             "control" -> handleRemoteControl(data,false)
             "control-context-request" -> issueControlContext()
+            "input-reset" -> {
+                controlContexts.clear()
+                RemoteControlAccessibilityService.clearPending()
+            }
             "control-permission-request" -> if (Lead.allowed) Lead.control(true) else Lead.asking = true
             "keyframe" -> relaySink?.requestKey()
             "jpeg" -> { jpeg = true; relaySink?.useJpeg() }
@@ -393,6 +397,7 @@ class ScreenShareService : Service() {
         // The phone issues this lease before action creation. Its age conservatively
         // includes both network directions, main-thread posting and execution waiting.
         val expires = controlContexts[data.optString("contextId")] ?: return done(ControlResult.REJECTED)
+        val contextId = data.optString("contextId")
         val issuedAt = expires - 1000
         val frameAge = data.optDouble("frameAgeMs")
         val frameTimeUs = data.optDouble("frameTimeUs")
@@ -403,6 +408,7 @@ class ScreenShareService : Service() {
             val sourceAge = if (relayEvidence) now - frameTimeUs / 1000 else frameAge + now - issuedAt
             val metrics = currentDisplayMetrics()
             acceptsControl && now < expires && sourceAge.isFinite() && sourceAge >= 0 && sourceAge < 2000 &&
+                controlContexts[contextId] == expires && data.optString("videoMode") in setOf("direct", "relay") &&
                 geometry == geometryId && now - sourceAge >= geometrySinceUs / 1000.0 &&
                 metrics.widthPixels == displayWidth && metrics.heightPixels == displayHeight && rotation() == displayRotation
         }

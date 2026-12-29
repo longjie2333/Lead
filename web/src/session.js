@@ -201,7 +201,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       if (ws === socket) signal(data)
     }, (mode, frame) => {
       if (ws !== socket || !view.relay) return
-      if (mode) frameEvidence = { mode: 'relay', timestamp: frame.timestamp, paintedAt: performance.now() }
+      if (mode) frameEvidence = { mode: 'relay', timestamp: frame.timestamp, width: frame.width, height: frame.height, paintedAt: performance.now() }
       else invalidateFrame()
       update({
         visible: !!mode,
@@ -419,7 +419,11 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     videoFrameCallback = video.requestVideoFrameCallback((now, metadata) => {
       videoFrameCallback = undefined
       if (pc !== peerConnection || view.ended) return
-      if (!Number.isFinite(metadata.captureTime)) return finishOnRelay('浏览器缺少采集时间，切换中继')
+      if (!Number.isFinite(metadata.captureTime)) {
+        if (performance.now() - geometryReceivedAt >= 2000) return finishOnRelay('浏览器缺少采集时间，切换中继')
+        watchVideoFrames(pc)
+        return
+      }
       firstFrame()
       if (metadata.captureTime >= geometryReceivedAt && metadata.width === streamWidth && metadata.height === streamHeight) {
         frameEvidence = { mode: 'direct', capturedAt: metadata.captureTime, paintedAt: performance.now() }
@@ -443,6 +447,10 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function invalidateFrame() {
+    if (frameEvidence) {
+      signal({ type: 'input-reset' })
+      controlContext = undefined
+    }
     frameEvidence = undefined
     gestures.reset()
   }
