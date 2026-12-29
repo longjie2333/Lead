@@ -87,6 +87,8 @@ internal object Lead {
     val selfControlBlocked: Boolean get() = inApp && currentConfig?.blockSelfControl == true
     var stage by mutableStateOf(Stage.IDLE)
     var allowed by mutableStateOf(false)
+    var controlEpoch = java.util.UUID.randomUUID().toString()
+        private set
     var asking by mutableStateOf(false)
     var enablingForRequest = false
     var reconnecting by mutableStateOf(false)
@@ -140,17 +142,21 @@ internal object Lead {
         }
     }
     fun control(enable: Boolean) {
-        allowed = enable && stage == Stage.SHARING && RemoteControlAccessibilityService.isRunning()
+        val next = enable && stage == Stage.SHARING && RemoteControlAccessibilityService.isRunning()
+        if (next != allowed) controlEpoch = java.util.UUID.randomUUID().toString()
+        allowed = next
         if (!allowed) RemoteControlAccessibilityService.clearPending()
         enablingForRequest = false
         asking = false
-        core?.sendSignal(id,JSONObject().put("type","control-permission-status").put("enabled",allowed).toString())
+        core?.sendSignal(id,JSONObject().put("type","control-permission-status").put("enabled",allowed)
+            .put("controlEpoch", controlEpoch).toString())
     }
     fun stop() {
         generation++
         reconnecting = false
         enablingForRequest = false
         allowed = false
+        controlEpoch = java.util.UUID.randomUUID().toString()
         asking = false
         id = ""
         RemoteControlAccessibilityService.clearPending()

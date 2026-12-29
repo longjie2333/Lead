@@ -240,7 +240,8 @@ class ScreenShareService : Service() {
 
     private fun info() {
         sendJson(JSONObject().put("type","stream-info").put("width",captureWidth).put("height",captureHeight)
-            .put("forceRelay",Lead.forceRelay).put("qualityMode",qualityProfile.mode).put("controlEnabled",Lead.allowed))
+            .put("forceRelay",Lead.forceRelay).put("qualityMode",qualityProfile.mode).put("controlEnabled",Lead.allowed)
+            .put("controlEpoch", Lead.controlEpoch))
     }
 
     internal fun signal(data: JSONObject) {
@@ -307,6 +308,7 @@ class ScreenShareService : Service() {
             sendControlAck(viewerId, requestId, action, ok, fromDataChannel)
         }
         if (Lead.selfControlBlocked || !Lead.allowed || !RemoteControlAccessibilityService.isRunning()) return done(false)
+        if (data.optString("controlEpoch") != Lead.controlEpoch) return done(false)
         if (action == "pointer") return
         if (action == "multiSwipe") {
             val pointers = data.optJSONArray("pointers") ?: JSONArray()

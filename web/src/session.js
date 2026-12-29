@@ -36,6 +36,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let peerConnection
   let controlChannel
   let controlSequence = 0
+  let controlEpoch = ''
   let ackTimer
   let preferSocketUntil = 0
   let iceServers = []
@@ -263,6 +264,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       iceDeadline = setTimeout(iceTimeout, 15000)
     }
     if (data.type === 'stream-info') {
+      controlEpoch = data.controlEpoch || ''
       if (data.qualityMode) setQualityMode(data.qualityMode, false)
       // Rotation and quality changes also send stream-info while the phone
       // is still displaying the permission prompt.
@@ -296,6 +298,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     }
     if (!view.relay && data.type === 'route') renderRoute(data.localType,data.remoteType)
     if (data.type === 'control-permission-status') {
+      if (controlEpoch !== data.controlEpoch) gestures.reset()
+      controlEpoch = data.controlEpoch || ''
       updateControlPermission(data.enabled)
       update({ controlStatus: data.message || (data.enabled ? '控制权限已开启' : '未授权') })
       return
@@ -403,9 +407,9 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function sendControl(command) {
-    if (!view.controlEnabled || !view.visible || socket?.readyState !== WebSocket.OPEN) return
+    if (!view.controlEnabled || !view.visible || !controlEpoch || socket?.readyState !== WebSocket.OPEN) return
     const requestId = ++controlSequence
-    const message = JSON.stringify({type: 'control', requestId, ...command})
+    const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch})
     let sentDirect = false
     if (!view.relay && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
       && performance.now() >= preferSocketUntil && controlChannel.bufferedAmount < 8192) {

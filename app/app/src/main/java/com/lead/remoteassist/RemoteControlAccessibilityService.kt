@@ -102,6 +102,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         val run: RemoteControlAccessibilityService.() -> Boolean,
         val callback: (Boolean) -> Unit,
         val session: String = Lead.id,
+        val epoch: String = Lead.controlEpoch,
         val queuedAt: Long = android.os.SystemClock.uptimeMillis(),
     )
 
@@ -120,7 +121,8 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         val command = pending.removeFirstOrNull() ?: return
         active = command
         val valid = instance === this && Lead.allowed && !Lead.selfControlBlocked && !Lead.reconnecting &&
-            command.session == Lead.id && android.os.SystemClock.uptimeMillis() - command.queuedAt < 600
+            command.session == Lead.id && command.epoch == Lead.controlEpoch &&
+            android.os.SystemClock.uptimeMillis() - command.queuedAt < 600
         if (!valid || !runCatching { command.run(this) }.getOrDefault(false)) finish(command, false)
     }
 
