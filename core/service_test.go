@@ -187,6 +187,8 @@ func TestResume(t *testing.T) {
 	if newID == id {
 		t.Fatal("reused transport id")
 	}
+	s.SendSignal(newID, `{"type":"stream-info","stateSynced":true}`)
+	expect(t, second, "stream-info")
 	s.SendSignal(id, `{"type":"stale"}`)
 	second.WriteJSON(map[string]string{"type": "ping"})
 	expect(t, second, "pong")
@@ -204,6 +206,64 @@ func expect(t *testing.T, c *websocket.Conn, kind string) map[string]any {
 		t.Fatalf("want %s got %v %v", kind, m["type"], e)
 	}
 	return m
+}
+
+func TestResumeDeadlineRequiresPhoneSync(t *testing.T) {
+	s, es := fixture(t)
+	s.grace = 3 * time.Second
+	connect := signaling(t, s)
+	first := connect(s.token, "")
+	key := expect(t, first, "waiting")["resume"].(string)
+	id := es.wait(t, "request")
+	s.Approve(id)
+	expect(t, first, "config")
+	first.Close()
+	es.wait(t, "paused")
+	until := func() time.Time {
+		t.Helper()
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+			s.mu.Lock()
+			p := s.current
+			ready := p != nil && p.timer != nil
+			var value time.Time
+			if ready {
+				value = p.until
+			}
+			s.mu.Unlock()
+			if ready {
+				return value
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("missing recovery deadline")
+		return time.Time{}
+	}
+	original := until()
+	second := connect(s.token, key)
+	expect(t, second, "config")
+	newID := es.wait(t, "resumed")
+	if !until().Equal(original) {
+		t.Fatal("config extended deadline")
+	}
+	if _, _, err := connect(s.token, key).ReadMessage(); !websocket.IsCloseError(err, 4001) {
+		t.Fatal("replaced live recovery candidate")
+	}
+	second.Close()
+	es.wait(t, "paused")
+	if !until().Equal(original) {
+		t.Fatal("partial recovery extended deadline")
+	}
+	third := connect(s.token, key)
+	expect(t, third, "config")
+	newID = es.wait(t, "resumed")
+	s.SendSignal(newID, `{"type":"stream-info","stateSynced":true}`)
+	expect(t, third, "stream-info")
+	s.mu.Lock()
+	committed := s.current.until.IsZero() && s.current.timer == nil
+	s.mu.Unlock()
+	if !committed {
+		t.Fatal("phone synchronization did not commit recovery")
+	}
 }
 
 func TestRelayResync(t *testing.T) {

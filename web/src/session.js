@@ -272,10 +272,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     if (data.type === 'config') {
       approved = true
       resume = data.resume || ''
-      reconnectUntil = 0
       saveResume()
-      clearTimeout(expiryTimer)
-      expiryTimer = undefined
       retryDelay = 1000
       pingTimer = setInterval(() => signal({type:'ping', time:performance.now()}), 2000)
       iceServers = data.iceServers
@@ -287,6 +284,12 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       iceDeadline = setTimeout(iceTimeout, 15000)
     }
     if (data.type === 'stream-info') {
+      if (data.stateSynced === true) {
+        reconnectUntil = 0
+        clearTimeout(expiryTimer)
+        expiryTimer = undefined
+        saveResume()
+      }
       if (geometryId !== data.geometryId || streamWidth !== data.width || streamHeight !== data.height) {
         invalidateFrame()
         geometryReceivedAt = performance.now()

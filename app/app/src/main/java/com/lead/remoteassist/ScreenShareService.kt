@@ -303,6 +303,7 @@ class ScreenShareService : Service() {
 
     private fun info() {
         sendJson(JSONObject().put("type","stream-info").put("width",captureWidth).put("height",captureHeight)
+            .put("stateSynced", true)
             .put("forceRelay",Lead.forceRelay).put("qualityMode",qualityProfile.mode).put("controlEnabled",Lead.allowed)
             .put("controlEpoch", Lead.controlEpoch).put("geometryId", geometryId).put("geometrySinceUs", geometrySinceUs))
     }
