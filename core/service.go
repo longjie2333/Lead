@@ -353,6 +353,9 @@ func (s *Service) Approve(id string) bool {
 
 // IceServers supplies the same validated configuration to Android and the browser.
 func (s *Service) IceServers() string {
+	if len(s.cfg.Stun) == 0 {
+		return "[]"
+	}
 	b, _ := json.Marshal([]any{map[string]any{"urls": s.cfg.Stun}})
 	return string(b)
 }

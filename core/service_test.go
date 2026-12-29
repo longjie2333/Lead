@@ -72,8 +72,9 @@ func TestStunDefaults(t *testing.T) {
 	custom := []string{"stun:private.example.com:3478", "stun:stun.cloudflare.com:3478"}
 	for _, tc := range []struct{ input, expected []string }{
 		{nil, want},
-		{[]string{"stun:stun.cloudflare.com:3478"}, want},
-		{[]string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}, want},
+		{[]string{}, []string{}},
+		{[]string{"stun:stun.cloudflare.com:3478"}, []string{"stun:stun.cloudflare.com:3478"}},
+		{[]string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}, []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}},
 		{custom, custom},
 	} {
 		cfg.Stun = tc.input
@@ -81,9 +82,18 @@ func TestStunDefaults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if tc.input == nil {
+			var fields map[string]json.RawMessage
+			json.Unmarshal(raw, &fields)
+			delete(fields, "Stun")
+			raw, _ = json.Marshal(fields)
+		}
 		parsed, err := parse(string(raw))
 		if err != nil || !slices.Equal(parsed.Stun, tc.expected) {
 			t.Fatalf("input %v: got %v, %v", tc.input, parsed.Stun, err)
+		}
+		if len(tc.expected) == 0 && (&Service{cfg: parsed}).IceServers() != "[]" {
+			t.Fatal("disabled STUN produced an empty urls object")
 		}
 	}
 }

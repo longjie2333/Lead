@@ -644,6 +644,7 @@ class ScreenShareService : Service() {
         for (index in 0 until servers.length()) {
             val server = servers.getJSONObject(index)
             val urls = server.get("urls")
+            if (urls is JSONArray && urls.length() == 0) continue
             val builder = when (urls) {
                 is JSONArray -> PeerConnection.IceServer.builder((0 until urls.length()).map { urls.getString(it) })
                 else -> PeerConnection.IceServer.builder(urls.toString())
