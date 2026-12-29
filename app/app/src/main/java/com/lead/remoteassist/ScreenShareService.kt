@@ -49,7 +49,8 @@ class ScreenShareService : Service() {
 
     internal fun invalidateCapture() {
         captureActive = false
-        relaySink?.close()
+        releaseSafely("disable video track") { videoTrack?.setEnabled(false) }
+        releaseSafely("stop relay writes") { relaySink?.close() }
     }
     private var relaySink: RelaySink? = null
     private var directSelected = false
@@ -194,13 +195,26 @@ class ScreenShareService : Service() {
         }
         stopRelay()
         peers.keys.toList().forEach(::removePeer)
-        runCatching { screenCapturer?.stopCapture() }
-        screenCapturer?.dispose()
-        videoTrack?.dispose()
-        videoSource?.dispose()
-        surfaceTextureHelper?.dispose()
-        peerConnectionFactory?.dispose()
-        eglBase?.release()
+        val capturer = screenCapturer
+        screenCapturer = null
+        releaseSafely("stop capture") { capturer?.stopCapture() }
+        releaseSafely("capture") { capturer?.dispose() }
+        val track = videoTrack
+        videoTrack = null
+        releaseSafely("video track") { track?.dispose() }
+        val source = videoSource
+        videoSource = null
+        releaseSafely("video source") { source?.dispose() }
+        val helper = surfaceTextureHelper
+        surfaceTextureHelper = null
+        releaseSafely("capture surface") { helper?.dispose() }
+        val factory = peerConnectionFactory
+        peerConnectionFactory = null
+        releaseSafely("peer factory") { factory?.dispose() }
+        val egl = eglBase
+        eglBase = null
+        releaseSafely("EGL") { egl?.release() }
+        Log.i(TAG, "Share cleanup completed")
         super.onDestroy()
     }
 
@@ -262,8 +276,12 @@ class ScreenShareService : Service() {
     }
 
     private fun stopRelay() {
-        relaySink?.let { videoTrack?.removeSink(it); it.close() }
+        val sink = relaySink
         relaySink = null
+        if (sink != null) {
+            releaseSafely("detach relay") { videoTrack?.removeSink(sink) }
+            releaseSafely("relay") { sink.close() }
+        }
         jpeg = false
     }
 
@@ -539,8 +557,12 @@ class ScreenShareService : Service() {
 
     private fun removePeer(viewerId: String) {
         senders.remove(viewerId)
-        controlChannels.remove(viewerId)?.run { unregisterObserver(); close(); dispose() }
-        peers.remove(viewerId)?.dispose()
+        val channel = controlChannels.remove(viewerId)
+        releaseSafely("channel observer") { channel?.unregisterObserver() }
+        releaseSafely("close channel") { channel?.close() }
+        releaseSafely("dispose channel") { channel?.dispose() }
+        val peer = peers.remove(viewerId)
+        releaseSafely("peer") { peer?.dispose() }
     }
 
     private fun createControlChannel(viewerId: String, peerConnection: PeerConnection) {

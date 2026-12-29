@@ -238,6 +238,7 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
         }
     }
     private fun send(kind: Int,key: Boolean,pts: Long,w: Int,h: Int,data: ByteArray): Boolean {
+        if (closed || session != Lead.id) return false
         val packet = ByteBuffer.allocate(18+data.size).put(kind.toByte()).put(if (key) 1.toByte() else 0.toByte())
             .putInt(sequence++).putLong(pts).putShort(w.toShort()).putShort(h.toShort()).put(data)
         val sent = bridge.pushVideoFrame(session,packet.array())
@@ -252,16 +253,35 @@ internal class RelaySink(private val shared: EglBase.Context, private val bridge
     }
     private fun releaseCodec() {
         worker.removeCallbacks(poll)
-        runCatching { drawer?.release() }; drawer = null
-        runCatching { gl?.release() }; gl = null
-        runCatching { egl?.release() }; egl = null
-        surface?.release(); surface = null
-        runCatching { codec?.stop() }
-        runCatching { codec?.release() }; codec = null
+        val oldDrawer = drawer
+        drawer = null
+        releaseSafely("frame drawer") { oldDrawer?.release() }
+        val oldGl = gl
+        gl = null
+        releaseSafely("GL drawer") { oldGl?.release() }
+        val oldEgl = egl
+        egl = null
+        releaseSafely("encoder EGL") { oldEgl?.release() }
+        val oldSurface = surface
+        surface = null
+        releaseSafely("encoder surface") { oldSurface?.release() }
+        val encoder = codec
+        codec = null
+        releaseSafely("stop codec") { encoder?.stop() }
+        releaseSafely("release codec") { encoder?.release() }
         headers = byteArrayOf()
     }
+    @Synchronized
     fun close() {
+        if (closed) return
         closed = true
-        worker.post { releaseCodec(); thread.quitSafely() }
+        worker.removeCallbacks(refresh)
+        worker.removeCallbacks(poll)
+        if (!worker.post {
+            try { releaseCodec() } finally {
+                thread.quitSafely()
+                Log.i(VIDEO_STATS_TAG, "Encoder cleanup completed")
+            }
+        }) Log.e(VIDEO_STATS_TAG, "Encoder cleanup could not be scheduled")
     }
 }

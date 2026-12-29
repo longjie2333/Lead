@@ -167,6 +167,6 @@ internal object Lead {
         val previous = core
         core = null
         share?.stopSelf()
-        previous?.stop()
+        releaseSafely("native service") { previous?.stop() }
     }
 }
