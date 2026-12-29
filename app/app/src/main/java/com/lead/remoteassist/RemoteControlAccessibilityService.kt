@@ -21,6 +21,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) {
+            mainHandler.removeCallbacks(timeout)
+            active?.callback?.invoke(ControlResult.UNKNOWN)
+            active = null
             Lead.control(false)
             instance = null
         }
@@ -171,7 +174,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             while (queue.isNotEmpty()) queue.removeFirst().callback(ControlResult.REJECTED)
         }
 
-        fun perform(action: String, payload: Map<String, Double>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (ControlResult) -> Unit) {
+        internal fun perform(action: String, payload: Map<String, Double>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (ControlResult) -> Unit) {
             val service = instance ?: return callback(ControlResult.REJECTED)
             service.enqueue(Command({
                 when (action) {
@@ -191,7 +194,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             }, callback, validAtSubmission))
         }
 
-        fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (ControlResult) -> Unit) {
+        internal fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (ControlResult) -> Unit) {
             val service = instance ?: return callback(ControlResult.REJECTED)
             service.enqueue(Command({ multiSwipeNormalized(strokes, durationMs) }, callback, validAtSubmission))
         }
