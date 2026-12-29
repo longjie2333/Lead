@@ -44,6 +44,7 @@ export function bindGestures(layer, getMedia, sendControl) {
     const pointer = {
       mediaWidth: point.mediaWidth,
       mediaHeight: point.mediaHeight,
+      mapping: point.mapping,
       x: point.x,
       y: point.y,
       startX: point.x,
@@ -60,6 +61,10 @@ export function bindGestures(layer, getMedia, sendControl) {
       longPressTimer = setTimeout(() => {
         const current = activePointers.get(longPressPointerId)
         if (!current || activePointers.size !== 1) return
+        const media = getMedia()
+        if (!media || (media.videoWidth || media.width) !== current.mediaWidth || (media.videoHeight || media.height) !== current.mediaHeight) return reset()
+        const point = videoPoint(event)
+        if (!point || point.mapping !== current.mapping) return reset()
         longPressSent = true
         sendControl({action: 'longPress', x: current.x, y: current.y, durationMs: 650})
       }, 650)
@@ -74,7 +79,7 @@ export function bindGestures(layer, getMedia, sendControl) {
     if (!pointer) return
     const point = videoPoint(event)
     if (!point) return
-    if (point.mediaWidth !== pointer.mediaWidth || point.mediaHeight !== pointer.mediaHeight) return reset()
+    if (point.mapping !== pointer.mapping) return reset()
     event.preventDefault()
     if (Math.hypot(point.x-pointer.startX,point.y-pointer.startY) > 0.015) clearTimeout(longPressTimer)
     pointer.x = point.x
@@ -86,7 +91,7 @@ export function bindGestures(layer, getMedia, sendControl) {
     const pointer = activePointers.get(event.pointerId)
     if (!pointer) return
     const point = videoPoint(event)
-    if (!point || point.mediaWidth !== pointer.mediaWidth || point.mediaHeight !== pointer.mediaHeight) return reset()
+    if (!point || point.mapping !== pointer.mapping) return reset()
     event.preventDefault()
     pointer.x = point.x
     pointer.y = point.y
@@ -195,7 +200,10 @@ export function bindGestures(layer, getMedia, sendControl) {
     const x = (event.clientX - content.left) / content.width
     const y = (event.clientY - content.top) / content.height
     if (x < 0 || x > 1 || y < 0 || y > 1) return null
-    return {x: clamp(x), y: clamp(y), mediaWidth: video.videoWidth || video.width, mediaHeight: video.videoHeight || video.height}
+    const mediaWidth = video.videoWidth || video.width
+    const mediaHeight = video.videoHeight || video.height
+    const mapping = [mediaWidth, mediaHeight, content.left, content.top, content.width, content.height].join('/')
+    return {x: clamp(x), y: clamp(y), mediaWidth, mediaHeight, mapping}
   }
 
   return {

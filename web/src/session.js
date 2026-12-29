@@ -425,8 +425,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
         return
       }
       firstFrame()
-      if (metadata.captureTime >= geometryReceivedAt && metadata.width === streamWidth && metadata.height === streamHeight) {
-        frameEvidence = { mode: 'direct', capturedAt: metadata.captureTime, paintedAt: performance.now() }
+      if (metadata.captureTime >= geometryReceivedAt && matchesGeometry(metadata.width, metadata.height)) {
+        frameEvidence = { mode: 'direct', capturedAt: metadata.captureTime, width: metadata.width, height: metadata.height, paintedAt: performance.now() }
       } else invalidateFrame()
       watchVideoFrames(pc)
     })
@@ -434,6 +434,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
 
   function freshFrame() {
     if (!frameEvidence || !geometryId || document.visibilityState === 'hidden') return false
+    if (!matchesGeometry(frameEvidence.width, frameEvidence.height)) return false
     const now = performance.now()
     if (now - frameEvidence.paintedAt >= 2000) return false
     if (frameEvidence.mode === 'direct') {
@@ -444,6 +445,12 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     if (frameEvidence.timestamp < geometrySinceUs) return false
     const age = now - controlContext.receivedAt + controlContext.phoneTimeMs - frameEvidence.timestamp / 1000
     return age < 2000
+  }
+
+  function matchesGeometry(width, height) {
+    if (!(width > 0 && height > 0 && streamWidth > 0 && streamHeight > 0)) return false
+    // Scaling can round each edge to an even pixel while preserving the mapping.
+    return Math.abs(width * streamHeight - height * streamWidth) <= 2 * Math.max(width, height, streamWidth, streamHeight)
   }
 
   function invalidateFrame() {
