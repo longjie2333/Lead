@@ -7,6 +7,22 @@ import { unpack } from '../src/relay.js'
 const { chromium, devices } = createRequire(import.meta.url)('playwright-core')
 const browser = await chromium.launch({executablePath:process.env.BROWSER_BIN, headless:true})
 const origin = 'https://lead.example.com'
+const phoneNow = () => performance.now()
+const streamInfo = (patch = {}) => ({type:'stream-info',stateSynced:true,controlEpoch:'test-epoch',geometryId:'test-geometry',
+  geometrySinceUs:0,width:128,height:96,...patch})
+function contextReply(ws) {
+  ws.send(JSON.stringify({type:'control-context',controlEpoch:'test-epoch',contextId:'test-context',phoneTimeMs:phoneNow()}))
+}
+function keepFramesFresh(page, ws, packet) {
+  const send = () => {
+    const updated = Buffer.from(packet)
+    updated.writeBigUInt64BE(BigInt(Math.floor(phoneNow() * 1000)),6)
+    ws.send(updated)
+  }
+  send()
+  const timer = setInterval(send,750)
+  page.once('close', () => clearInterval(timer))
+}
 const frame = (jpeg, color = 'red', sequence = 0) => {
   const args = jpeg ? ['-f','mjpeg'] : ['-c:v','libx264','-profile:v','baseline','-level','4.0','-f','h264']
   const data = execFileSync(process.env.FFMPEG_BIN || 'ffmpeg',['-loglevel','error','-f','lavfi','-i','color=c='+color+':s=128x96','-frames:v','1',...args,'pipe:1'])
@@ -29,11 +45,19 @@ async function expectColor(page, channel) {
   }, channel, {timeout:6000})
 }
 try {
-  for (const mode of ["invitation","p2p","upgrade","iphone","ipad","h264","jpeg","expiry"]) {
+  for (const mode of ["invitation","p2p","upgrade","capture-metadata","iphone","ipad","h264","jpeg","expiry"]) {
     const jpeg = mode === "jpeg"
     const ios = mode === 'iphone' || mode === 'ipad'
     const device = mode === 'iphone' ? devices['iPhone 15'] : {viewport:{width:390,height:844},hasTouch:true}
     const page = await browser.newPage(device)
+    if (mode !== 'capture-metadata') await page.addInitScript(() => {
+      const callback = HTMLVideoElement.prototype.requestVideoFrameCallback
+      HTMLVideoElement.prototype.requestVideoFrameCallback = function(handler) {
+        // The loopback canvas sender has no absolute capture-time extension.
+        // Supply fixture-owned capture evidence for the capable-direct branch.
+        return callback.call(this, (now, metadata) => handler(now, {...metadata, captureTime:metadata.receiveTime}))
+      }
+    })
     const errors = []
     page.on('pageerror',e => errors.push(e.message))
     if (jpeg) await page.addInitScript(() => { delete window.VideoDecoder })
@@ -81,14 +105,14 @@ try {
       await page.close()
       continue
     }
-    if (mode === 'p2p' || mode === 'upgrade') {
+    if (mode === 'p2p' || mode === 'upgrade' || mode === 'capture-metadata') {
       let linked, controls = [], upgraded = false, offer
       const settings = []
-      let media, relayExpected = mode === 'upgrade'
+      let media, relayExpected = mode !== 'p2p'
       const preview = frame(false)
       await page.routeWebSocket('wss://media.lead.example.com/video', ws => ws.onMessage(() => {
         media = ws
-        ws.send(preview)
+        keepFramesFresh(page, ws, preview)
       }))
       await page.routeWebSocket('wss://lead.example.com/ws', ws => {
         linked = ws
@@ -96,6 +120,7 @@ try {
           const m = JSON.parse(raw)
           if (m.token) {
             ws.send(JSON.stringify({type:'config',iceServers:[]}))
+            ws.send(JSON.stringify(streamInfo(mode !== 'upgrade' ? {width:320,height:160} : {})))
             offer = await page.evaluate(async () => {
               const pc = window.sender = new RTCPeerConnection({iceServers:[]})
               const canvas = document.createElement('canvas')
@@ -111,13 +136,15 @@ try {
               return pc.localDescription.toJSON()
             })
             ws.send(JSON.stringify({type:'candidate', candidate:'invalid', sdpMid:'0', sdpMLineIndex:0}))
-            if (mode === 'p2p') ws.send(JSON.stringify(offer))
+            if (mode !== 'upgrade') ws.send(JSON.stringify(offer))
           } else if (m.type==='answer') await page.evaluate(answer => sender.setRemoteDescription(answer),m)
+          else if (m.type==='control-context-request') contextReply(ws)
           else if (m.type==='control') controls.push(m.action)
           else if (m.type==='quality-mode' || m.type==='control-permission-request') settings.push(m)
           else if (m.type==='direct') upgraded = true
           else if (m.type==='relay') {
             if (!relayExpected) errors.push('unexpected relay')
+            if (mode === 'capture-metadata') ws.send(JSON.stringify(streamInfo({controlEnabled:true})))
             ws.send(JSON.stringify({type:'relay-ready',ticket:'preview',url:'wss://media.lead.example.com/video'}))
           }
           else if (m.type==='jpeg') media.send(frame(true, 'blue', 2))
@@ -125,8 +152,21 @@ try {
         })
       })
       await page.goto(origin+'/#/r/'+'a'.repeat(43))
+      if (mode === 'capture-metadata') {
+        await expectColor(page, 0)
+        await page.locator('[title="主页"]').click()
+        await page.locator('[title="连接监控"]').click()
+        await page.getByText('等待确认', {exact:true}).waitFor({timeout:3000})
+        assert.deepEqual(controls, ['home'])
+        assert.deepEqual(await page.evaluate(() => commands), [])
+        assert.deepEqual(errors, [])
+        console.log('Missing capture-time metadata selected relay and retained authorized control')
+        await page.close()
+        continue
+      }
       if (mode === 'upgrade') {
         await expectColor(page, 0)
+        linked.send(JSON.stringify(streamInfo({width:320,height:160})))
         linked.send(JSON.stringify(offer))
         await page.locator('canvas').waitFor({state:'hidden',timeout:10000})
       }
@@ -143,7 +183,7 @@ try {
         await page.getByText('等待手机授权').waitFor()
         assert.deepEqual(settings, [{type:'control-permission-request'}, {type:'quality-mode', mode:'quality'}])
       }
-      linked.send(JSON.stringify({type:'control-permission-status',enabled:true}))
+      linked.send(JSON.stringify({type:'control-permission-status',enabled:true,controlEpoch:'test-epoch'}))
       await page.getByText('控制权限已开启').waitFor({timeout:3000})
       // Dismissing settings over the video must consume the touch locally.
       await page.touchscreen.tap(195,384)
@@ -155,11 +195,15 @@ try {
         await page.locator('[title="连接监控"]').click()
         await page.getByText('操作未确认').waitFor({timeout:4000})
         await page.locator('[title="返回"]').click()
+        assert.deepEqual(controls,[])
+        linked.send(JSON.stringify({type:'control-ack',requestId:1,controlEpoch:'test-epoch',action:'home',result:'completed',ok:true}))
+        await page.getByText('主页', {exact:true}).waitFor({timeout:3000})
+        await page.locator('[title="返回"]').click()
         assert.deepEqual(controls,['back'])
         assert.deepEqual(await page.evaluate(() => commands),['home'])
       } else {
         relayExpected = true
-        linked.send(JSON.stringify({type:'stream-info',forceRelay:true,controlEnabled:true}))
+        linked.send(JSON.stringify(streamInfo({forceRelay:true,controlEnabled:true})))
         await expectColor(page, 0)
         // A decoder can accept new input but stop producing frames after the first one.
         await page.evaluate(() => {
@@ -237,8 +281,9 @@ try {
         if (attempts > 5) return ws.send(JSON.stringify({type:'waiting'}))
         if (attempts === 2) return ws.close({code:4001})
         ws.send(JSON.stringify({type:'config',iceServers:[],resume:'session-test'}))
-        ws.send(JSON.stringify({type:'stream-info',forceRelay:jpeg || ios,controlEnabled:attempts < 5}))
+        ws.send(JSON.stringify(streamInfo({forceRelay:jpeg || ios,controlEnabled:attempts < 5})))
       }
+      if (m.type==='control-context-request') contextReply(ws)
       if (m.type==='control') {
         controls.push(m.action)
         ws.send(JSON.stringify({type:'control-ack',requestId:m.requestId,controlEpoch:m.controlEpoch,action:m.action,result:'completed',ok:true}))
@@ -248,7 +293,7 @@ try {
     }))
     await page.routeWebSocket('wss://media.lead.example.com/video',ws => ws.onMessage(() => {
       media = ws
-      ws.send(packet)
+      keepFramesFresh(page, ws, packet)
     }))
     await page.goto(origin+'/#/r/'+'a'.repeat(43))
     await expectColor(page, 0)
