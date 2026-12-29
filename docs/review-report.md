@@ -27,7 +27,7 @@ Vite 构建及 12 组真实 Edge 集成通过，原生直连和时间戳直连�
 
 ### R03 构建交付
 
-C12 修复提交为 2f78b07，C10 修复提交为 b3f16c5。Web、三 ABI AAR、签名 Release 与 Debug APK 均已重建，包内 Go 库核对包含本轮 Web 资源 index-6gRKjjzN.js。Android 两种构建的 Lint 均为 0 错误、8 警告，Release 签名及 16 KiB 对齐校验通过。版本沿用 1.0.0-beta.7，产物位置和摘要见 [验证记录](testing.md)。本轮移除录屏周期重挂接，设备侧闪黑消失仍待真机验收；静止无新帧时继续按两秒源画面期限暂停输入。
+C12 修复提交为 2f78b07，C10 修复提交为 b3f16c5。Web、三 ABI AAR、签名 Release 与 Debug APK 均已重建，包内 Go 库核对包含本轮 Web 资源 index-6gRKjjzN.js。Android 两种构建的 Lint 均为 0 错误、8 警告，Release 签名及 16 KiB 对齐校验通过。版本沿用 1.0.0-beta.7，产物位置和摘要见 [验证记录](review-testing.md)。本轮移除录屏周期重挂接，设备侧闪黑消失仍待真机验收；静止无新帧时继续按两秒源画面期限暂停输入。
 
 ## R02 直连兼容性回归审查
 
@@ -43,7 +43,7 @@ C12 · P1 的补充修复保留原生视频轨道，并为缺少采集时间的�
 
 12 项 Web 原模块回归和 12 组 Edge 集成通过。新增证据包含原始浏览器元数据、直连 H.264/JPEG、缺少帧回调、临时中继升级、控制消息中的真实源时间、通道关闭恢复，以及过期/隐藏/旧几何拒绝。Go 三轮测试与 vet 通过。Android Debug/Release 各 19 项单元测试通过，新增三项分片测试覆盖边界、重组、超限与不完整帧。两种构建的 Lint 均为 0 错误、8 警告。
 
-Web、三 ABI AAR、签名 Release APK 与 Debug APK 已重建。每个 APK 中的 libgojni.so 都核对包含本轮 Web 资源 index-Df8TW0jD.js。Release 通过 APK 签名和 16 KiB 对齐检查，版本沿用 1.0.0-beta.7。构建及校验详情见 [验证记录](testing.md)。当前 adb 无连接设备，Android 采集、MediaCodec、真实网络性能及耐久继续待真机验收。
+Web、三 ABI AAR、签名 Release APK 与 Debug APK 已重建。每个 APK 中的 libgojni.so 都核对包含本轮 Web 资源 index-Df8TW0jD.js。Release 通过 APK 签名和 16 KiB 对齐检查，版本沿用 1.0.0-beta.7。构建及校验详情见 [验证记录](review-testing.md)。当前 adb 无连接设备，Android 采集、MediaCodec、真实网络性能及耐久继续待真机验收。
 
 ## 本轮修复约束
 

@@ -1,4 +1,8 @@
-# Lead 验证记录
+# Lead 审查验证记录
+
+[首页](../README.md) · [贡献指南](../CONTRIBUTING.md) · [审查报告](review-report.md)
+
+本文保留各轮执行结果、构建产物和证据缺口。可重复测试步骤、真机验收方法与屏幕传输统计见[贡献指南](../CONTRIBUTING.md#按改动选择测试)。
 
 ## R03 滑动拒绝与录屏闪黑修复验证
 
@@ -55,33 +59,17 @@ Release APK 位于 app/app/build/outputs/apk/release/LeadRemoteAssist-1.0.0-beta
 
 浏览器测试使用真实 Edge WebRTC、DataChannel 与像素解码，信令/媒体服务器由 Playwright 模拟。直连能力场景为本机合成视频显式提供受控 captureTime，另一个场景保留浏览器实际元数据，验证缺失时切换中继。iPhone/iPad 场景为标识及能力替身。Android 单元测试使用 JVM，下载测试使用内存 HTTPS 连接。
 
-本轮可重复执行的入口如下。
-
-```powershell
-npm.cmd run build --prefix web
-node --experimental-vm-modules --test web/tests/control.mjs
-node web/tests/browser.mjs
-go -C core test -count=10 ./...
-go -C core vet ./...
-```
-
-浏览器测试依赖和 BROWSER_BIN、FFMPEG_BIN、NODE_PATH 按下文配置。Android 验证在重新构建 AAR 后，从 app 目录执行以下任务。
-
-```powershell
-.\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:lintRelease
-```
-
 adb devices 当前为空。系统录屏授权/撤销、虚拟显示静止刷新、无障碍实际提交/取消/接管、完整真实隧道、签名发布、平台时限、50 次启停和两小时耐久仍按评审计划第 8 层验收。C02 · P1 按用户要求暂缓。
 
 ## 1.0.0-beta.1 历史验证报告
 
-## 共享授权与断线重连回归
+### 共享授权与断线重连回归
 
 - Android 独立模拟器使用模拟信令和系统录屏。编码画面可见 Lead 和系统无障碍设置。收到申请后首次开启服务即允许本次控制，服务已开启时需单独确认。断线期间撤销控制后，恢复连接时 controlEnabled 为 false，录屏启动时间未变。停止协助后系统录屏结束。
 - Go 与本地 GOST 连续 10 轮通过。测试直接切断主连接，检查旧媒体通道关闭、原网页重连、视频恢复与主动停止。为覆盖 GOST 半开连接，集成测试把心跳超时缩至 2 秒。正式参数为 35 秒，另用正式参数验证了一次。重连有效期默认 15 分钟，单元测试将其缩至 500 毫秒验证过期。
 - Edge 验证 WebRTC、DataChannel、H.264 和 JPEG。模拟第一次重连失败后恢复画面与控制，第二次断线期间撤销控制，恢复后只能查看。
 
-## 单 APK 初版的本地验证结果
+### 单 APK 初版的本地验证结果
 
 验证环境为 Windows、Go 1.27.4、GOST 3.3.3、Node 24、Edge 156、JDK 17、NDK 28.2.13676358。实际公网 GOST 配置没有改动。没有连接 Android 或 iPhone 真机，以下结果只覆盖构建、本机协议和桌面浏览器。
 
@@ -95,40 +83,17 @@ adb devices 当前为空。系统录屏授权/撤销、虚拟显示静止刷新�
 | Edge | 合成画面建立真实本机 WebRTC 和 DataChannel，授权前不发送控制，授权后可收到 home 消息。模拟信令和媒体 WebSocket，5 秒超时后实际解码 H.264，在禁用 WebCodecs 时解码 JPEG。两种模式均检查了渲染像素 |
 | 配置生成器 | 使用示例域名生成两份临时配置，核对两个隧道 ID、密码与域名一致 |
 
-浏览器测试使用本机另一端的合成画面及 FFmpeg 测试帧。GOST 集成测试里的媒体负载是测试字节。两者未与手机硬件编码器串联。Android 项目当前没有 JVM 单元测试源集，Gradle 的 testReleaseUnitTest 为 NO-SOURCE。
+浏览器测试使用本机另一端的合成画面及 FFmpeg 测试帧。GOST 集成测试里的媒体负载是测试字节。两者未与手机硬件编码器串联。该版本 Android 项目当时没有 JVM 单元测试源集，Gradle 的 testReleaseUnitTest 为 NO-SOURCE。
 
-## 可重复验证
+## 1.0.0-beta.1 历史待验项
 
-1. 先在根目录运行 npm ci --prefix web 和 npm run build --prefix web，让 go:embed 可以找到网页。在 core 目录执行 go test ./... 和 go vet ./...。
-2. 需要运行 TestGOST 时，将 GOST 示例配置复制到临时目录，将公开监听地址改成 127.0.0.1:19443 与 127.0.0.1:19444，保留内部 18080 和 18443。将示例密码替换为测试文件里的 loopback-integration-pass。仅限回环环境。配置测试证书，SAN 包含模板中三个域名，私钥仅交给测试进程。启动 GOST 后将 LEAD_TEST_CERT 环境变量设为本次测试的 PEM 证书路径。运行 go test -timeout 80s -count=10 ./...，结束后关闭测试进程。
-3. 浏览器测试需要 playwright-core 1.66.1 和 FFmpeg。可将 playwright-core 安装到临时 npm 项目，把 NODE_PATH 指向该项目的 node_modules。将 BROWSER_BIN、FFMPEG_BIN 指向 Chromium 系浏览器及 FFmpeg 的可执行文件，根目录运行 node web/tests/browser.mjs。
+以下为该版本记录的证据缺口，后续各轮的补充结果见上文；验收步骤及统计方法统一见[贡献指南](../CONTRIBUTING.md#真机和真实网络验收)。
 
-## 屏幕传输统计
-
-在手机开始共享前开启日志。首条作为基线，之后约每 10 秒采样一次。统计只写本机日志。测试后执行 `adb shell setprop log.tag.LeadVideo INFO` 关闭。
-
-```sh
-adb shell setprop log.tag.LeadVideo DEBUG
-adb logcat -s LeadVideo:D
-```
-
-按 `elapsedMs` 对齐各行。用同一连接内相邻两次的累计值之差除以间隔秒数，得到帧/秒或字节/秒。主连接重连后重新取基线，换 SSRC 或中继编码器实例时分别重取对应基线。静止和持续滑动各测 60 秒，直连和强制中继分开测，切换时两路可能同时发送。
-
-| 阶段 | 读数 |
-|---|---|
-| 采集 | `captured` 是采集回调次数，包含补帧。`peerRefreshes`、`relayStarts`、`refresh` 分别记录直连建立、中继启动和中继内部主动请求补帧的次数。请求可能合并，无法逐一抵扣采集帧。 |
-| 中继编码 | `limited` 为限帧或忙时跳过的输入。H.264 的 `submitted`、`encoded`、`keys` 分别为提交、实际输出和其中的关键帧数。`keyB` 含随帧附带的参数集，`deltaB` 含等待同步时丢弃的预测帧。`syncRequests`、`syncSkipped` 记录同步请求及等待同步时跳过的帧。JPEG 整帧数与字节单列为 `jpeg`、`jpegB`。 |
-| 中继写出 | `wss.Written` 和 `wss.Bytes` 只计成功写入 WebSocket 的帧和字节。`KeyFrames/KeyBytes` 与 `JpegFrames/JpegBytes` 为其中的 H.264 关键帧和 JPEG。每帧含 18 字节应用头。`Replaced` 为队列中被替换的帧，`Rejected` 为队满拒绝，后者已包含在 `pushFailed` 中。 |
-| WebRTC | 按视频 SSRC 读 `framesEncoded`、`keyFramesEncoded`、`framesSent` 和 `packetsSent`。`bytesSent` 是 RTP 负载，`headerBytesSent` 是头和填充。`retransmittedBytesSent` 为重传子集，避免重复相加。缺字段表示实现未提供。 |
-| 手机流量 | `uidTxB`、`uidRxB` 是 Android 对应用 UID 统计的网络层实际收发字节增量，系统无法计数时显示 `unavailable`。 |
-
-同一时间段内，中继图像净字节为 `Δwss.Bytes − 18 × Δwss.Written`。用 `ΔuidTxB − Δwss.Bytes − Σ(ΔbytesSent + ΔheaderBytesSent)` 估算其余上行流量。只扣除本段活跃的视频流。差额还包含信令、心跳、隧道、网络协议及应用其他流量，异步采样和发送缓冲会使短窗口出现偏差。
-
-## 仍需真机和真实网络验收
-
-- Android 8、14、15 或更高版本分别验证首次导入、覆盖升级、重置、拒绝、录屏授权被系统撤销和前台停止通知。旧账号不应被用于建立连接。
-- 同一 Wi-Fi、移动网络、跨运营商及受限 UDP 各一次。记录首帧时间、直连结果与中继恢复时间。确认 P2P 切换时系统只申请一次录屏授权，横竖屏切换后坐标准确。
-- 用 Android Chrome、桌面 Chrome 和 iPhone Safari 验收三种视频路径。验证本人撤回权限后，任何通道均不能继续执行手势。
-- Android 端实际连续启停 50 次，持续运行两小时，检查内存、耗电、温度、前台服务、录屏与隧道资源。此项与本地 GOST 的 50 轮独立测试分开记录。
-- 弱网 1%、3%、5% 丢包下对比 TLS 和 QUIC。均衡画质且带宽高于 5 Mbps 时，画面 P95 目标分别为 P2P 200 ms、H.264 中继 400 ms、JPEG 800 ms。中继操作确认 P95 目标为 250 ms。这些均为待测指标。
-- GitHub Actions 及实际版本发布尚未触发。
+| 范围 | 当时状态 |
+| --- | --- |
+| Android 8、14、15 及以上版本的导入、覆盖升级、权限与停止 | 待真机验收 |
+| 同 Wi-Fi、移动网络、跨运营商、UDP 受限与媒体切换 | 待真实网络验收 |
+| Android Chrome、桌面 Chrome、iPhone Safari 的视频与撤权 | 待跨设备验收 |
+| 手机连续启停 50 次、持续运行两小时及资源状态 | 待真机耐久验证；本地 GOST 50 轮结果单独记录 |
+| 1%、3%、5% 丢包下 TLS/QUIC、画面及操作确认 P95 | 待实测，目标值与测量方法见贡献指南 |
+| GitHub Actions 与实际版本发布 | 当时尚未触发 |
