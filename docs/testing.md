@@ -1,4 +1,41 @@
-# Lead 1.0.0-beta.1 验证报告
+# Lead 验证记录
+
+## R01 审查修复验证
+
+本轮源代码位于 review/architecture-safety-fixes 分支，功能版本沿用 1.0.0-beta.7。工具链使用 Go 1.27.5、Node 24.22.2、JDK 17、Gradle 8.14.3、Android SDK 36 和 NDK 28.2.13676358。详细发现与修复状态见 [审查报告](review-report.md)。
+
+| 检查 | 结果与证据范围 |
+| --- | --- |
+| Web 构建 | Vite build 通过 |
+| Web 原模块回归 | control.mjs 的 8 项通过，覆盖许可/租约、双通道串行、未知/异常发送、隐藏/冻结、缓存帧、几何及部分恢复 |
+| 浏览器集成 | Edge 的 9 组场景通过，覆盖邀请、直连、晚直连升级、缺少采集时间回退、iPhone/iPad 标识下的 JPEG、H.264、重连和固定期限 |
+| Go | go test -count=10 ./... 与 go vet ./... 通过，覆盖新增恢复和 v1/v2 双 provider STUN 回归；外部 GOST 场景按现有条件跳过 |
+| Go Mobile | 三 ABI 的 AAR 重新绑定成功，每个 libgojni.so 均核对含当前构建的 Web 资源名 |
+| Android 单元测试 | Debug 与 Release 各 16 项通过，包括去重/缺序/淘汰、动作参数范围/整数时长/全部多指轨迹、UTF-8/BOM/大小、三次 HTTPS 跳转、降级拒绝、解压上限及真实 30 秒慢正文预算 |
+| Android 构建 | assembleDebug 通过，使用本轮 AAR |
+| Android Lint | Debug 与 Release 均为 0 错误、8 警告，涉及版本可更新、ChromeOS ABI 和既有资源/代码建议 |
+
+浏览器测试使用真实 Edge WebRTC、DataChannel 与像素解码，信令/媒体服务器由 Playwright 模拟。直连能力场景为本机合成视频显式提供受控 captureTime，另一个场景保留浏览器实际元数据，验证缺失时切换中继。iPhone/iPad 场景为标识及能力替身。Android 单元测试使用 JVM，下载测试使用内存 HTTPS 连接。
+
+本轮可重复执行的入口如下。
+
+```powershell
+npm.cmd run build --prefix web
+node --experimental-vm-modules --test web/tests/control.mjs
+node web/tests/browser.mjs
+go -C core test -count=10 ./...
+go -C core vet ./...
+```
+
+浏览器测试依赖和 BROWSER_BIN、FFMPEG_BIN、NODE_PATH 按下文配置。Android 验证在重新构建 AAR 后，从 app 目录执行以下任务。
+
+```powershell
+.\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:lintRelease
+```
+
+adb devices 当前为空。系统录屏授权/撤销、虚拟显示静止刷新、无障碍实际提交/取消/接管、完整真实隧道、签名发布、平台时限、50 次启停和两小时耐久仍按评审计划第 8 层验收。C02 · P1 按用户要求暂缓。
+
+## 1.0.0-beta.1 历史验证报告
 
 ## 共享授权与断线重连回归
 
