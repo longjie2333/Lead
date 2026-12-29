@@ -100,7 +100,7 @@ internal object Lead {
     var generation = 0
     @Volatile var id = ""
     @Volatile var core: mobile.Service? = null
-    var share: ScreenShareService? = null
+    var share by mutableStateOf<ScreenShareService?>(null)
     fun applyBlockOverride(enabled: Boolean) {
         sessionConfig = sessionConfig?.copy(blockOverride = enabled)
         if (selfControlBlocked) RemoteControlAccessibilityService.clearPending()

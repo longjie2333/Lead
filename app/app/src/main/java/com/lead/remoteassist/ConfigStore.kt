@@ -69,7 +69,7 @@ internal object ConfigStore {
         source: URI? = null,
         read: () -> String,
     ) {
-        if (Lead.stage != Stage.IDLE || Lead.importing || resetting || probing) return
+        if (Lead.stage != Stage.IDLE || Lead.share != null || Lead.importing || resetting || probing) return
         // Invalidate late responses even when re-importing the same URL.
         importGeneration++
         Lead.importing = true
@@ -110,7 +110,7 @@ internal object ConfigStore {
                 } ?: return@runCatching "配置已是最新"
 
                 // Probing binds the tunnel. Wait if the user started waiting during the download.
-                snapshotFlow { Lead.stage == Stage.IDLE && !Lead.importing && !resetting }.first { it }
+                snapshotFlow { Lead.stage == Stage.IDLE && Lead.share == null && !Lead.importing && !resetting }.first { it }
                 if (generation != importGeneration) return@runCatching null
                 // Main-thread ownership is acquired before suspending. start/import
                 // share this boundary until probe and persistence have completed.
