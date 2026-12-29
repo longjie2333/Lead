@@ -62,6 +62,7 @@ class ScreenShareService : Service() {
     private val controlChannels = mutableMapOf<String, DataChannel>()
     private val iceServers = mutableListOf<PeerConnection.IceServer>()
     private var qualityProfile = QualityProfile.BALANCED
+    private val controlLedger = ControlLedger()
 
     private var eglBase: EglBase? = null
     private var peerConnectionFactory: PeerConnectionFactory? = null
@@ -317,11 +318,23 @@ class ScreenShareService : Service() {
         val viewerId = data.optString("viewerId")
         val action = data.optString("action")
         val requestId = data.optLong("requestId")
+        var record: ControlLedger.Record? = null
         fun done(ok: Boolean) {
+            record?.result = ok
             sendControlAck(viewerId, requestId, action, ok, fromDataChannel)
         }
         if (Lead.selfControlBlocked || !Lead.allowed || !RemoteControlAccessibilityService.isRunning()) return done(false)
         if (data.optString("controlEpoch") != Lead.controlEpoch) return done(false)
+        val rawId = data.opt("requestId") as? Number ?: return done(false)
+        if (rawId.toDouble() != requestId.toDouble()) return done(false)
+        controlLedger.enter(sid + "/" + Lead.controlEpoch)
+        val payloadText = data.toString()
+        controlLedger.find(requestId)?.let { previous ->
+            if (previous.payload != payloadText) return done(false)
+            previous.result?.let { return done(it) }
+            return
+        }
+        record = controlLedger.claim(requestId, payloadText) ?: return done(false)
         if (action == "pointer") return
         if (action == "multiSwipe") {
             val pointers = data.optJSONArray("pointers") ?: JSONArray()
