@@ -1,5 +1,25 @@
 # Lead 验证记录
 
+## R03 滑动拒绝与录屏闪黑修复验证
+
+代码提交为 2f78b07 和 b3f16c5，分支为 review/architecture-safety-fixes。版本沿用 1.0.0-beta.7，versionCode 为 10000207。构建顺序为 Web、三 ABI Go Mobile AAR、签名 Release APK 和 Debug APK。
+
+| 检查 | 结果与证据范围 |
+| --- | --- |
+| 回归复现 | 新增单指/多指测试在修复前分别得到 237.375 和 283.625 毫秒并失败，修复后通过 |
+| Web | Vite 生产构建及 16 项模块回归通过，覆盖滑动时长取整及边界、点击/长按/滚轮、静止超期/旧帧拒绝/新帧恢复 |
+| 浏览器 | 12 组真实 Edge 集成通过，原生直连及时间戳直连新增实际鼠标拖动，检查控制 DataChannel 上的整数时长、视频模式和几何 |
+| Go | go test -count=3 ./... 及 go vet ./... 通过，三 ABI AAR 重建成功 |
+| Android 单元测试 | Debug/Release 各 20 项通过，新增浏览器手势整数时长及多指轨迹被实际参数解析器接受的回归 |
+| 录屏产物 | Debug/Release 的 ScreenCapture 字节码均无 setSurface、postDelayed 和 refresh，保留 VirtualDisplay.resize |
+| Android Lint | Debug/Release 均为 0 错误、8 警告 |
+| APK 与资源 | assembleRelease/assembleDebug 通过，AAR 三 ABI、Debug 三 ABI 和 Release 两 ABI 的 libgojni.so 均含当前 Web 资源 index-6gRKjjzN.js |
+| 发布校验 | 使用本地已有发布签名，apksigner verify 及 zipalign -c -P 16 4 通过，核对版本号与 versionCode |
+
+Release APK 位于 app/app/build/outputs/apk/release/LeadRemoteAssist-1.0.0-beta.7.apk，大小为 73,546,782 字节，SHA-256 为 aa7fbe54f4e312588955f26cfaa37bbe1b2e0798a93fd10e180d1e197da4ea4e，同目录已生成 .sha256 文件。Debug APK 位于 app/app/build/outputs/apk/debug/LeadRemoteAssist-1.0.0-beta.7.apk。
+
+本轮通过持续绑定 Surface 移除周期性录屏输出中断。设备静止且停止产出新帧时，两秒源画面期限后控制暂停，新采集帧呈现并获得有效租约后恢复。浏览器集成使用真实 Edge 和 WebRTC，手机信令、编码输入及执行回执由测试替身提供。adb devices 无连接设备，真实黑屏消失、静止采集、旋转及无障碍执行尚待设备验收。C02 · P1 继续按用户要求暂缓。
+
 ## R02 直连兼容性修复验证
 
 源代码提交为 91350db，分支为 review/architecture-safety-fixes，版本沿用 1.0.0-beta.7。构建遵循 Web → Go Mobile AAR → APK 的资源链路。
