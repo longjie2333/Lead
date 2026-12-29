@@ -50,13 +50,13 @@ export function mediaReceiver(canvas, signal, rendered) {
     decoder = null
     pendingFrames = 0
   }
-  function paint(frame, width, height, mode) {
+  function paint(frame, width, height, mode, timestamp) {
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width
       canvas.height = height
     }
     context.drawImage(frame, 0, 0, width, height)
-    rendered(mode)
+    rendered(mode, { timestamp, width, height })
   }
   async function paintJpeg(frame, epoch) {
     // WebKit may expose createImageBitmap but reject JPEG blobs.
@@ -66,7 +66,7 @@ export function mediaReceiver(canvas, signal, rendered) {
       image.src = url
       await image.decode()
       if (epoch !== generation) return
-      paint(image, frame.width, frame.height, 'JPEG')
+      paint(image, frame.width, frame.height, 'JPEG', frame.timestamp)
       jpegRetry = false
     } finally { URL.revokeObjectURL(url) }
   }
@@ -104,7 +104,7 @@ export function mediaReceiver(canvas, signal, rendered) {
         output(frame) {
           try {
             if (decoder !== active) return
-            paint(frame, frame.displayWidth, frame.displayHeight, 'H.264')
+            paint(frame, frame.displayWidth, frame.displayHeight, 'H.264', frame.timestamp)
             pendingFrames--
             stopWaiting()
             if (pendingFrames > 0) waitForFrame()

@@ -39,6 +39,9 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let controlEpoch = ''
   let pendingControl = 0
   let controlContext
+  let frameEvidence
+  let videoFrameCallback
+  const freshnessTimer = setInterval(checkFreshness, 100)
   const contextTimer = setInterval(requestControlContext, 250)
   let ackTimer
   let preferSocketUntil = 0
@@ -46,7 +49,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let relayProvider = 'GOST'
   let statsTimer
   const gestures = bindGestures(layer, () => {
-    if (!view.visible || !view.controlEnabled) return null
+    if (!view.visible || !view.controlEnabled || !freshFrame()) return null
     return view.relay ? canvas : video
   }, sendControl)
 
@@ -114,6 +117,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function closeTransport() {
+    invalidateFrame()
     controlContext = undefined
     pendingControl = 0
     controlSequence = 0
@@ -145,6 +149,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function cleanupPeer() {
+    if (videoFrameCallback !== undefined) video.cancelVideoFrameCallback?.(videoFrameCallback)
+    videoFrameCallback = undefined
     clearTimeout(disconnected)
     disconnected = null
     clearInterval(statsTimer)
@@ -188,8 +194,10 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     const ws = socket = new WebSocket('wss://' + location.host + '/ws')
     receiver = mediaReceiver(canvas, data => {
       if (ws === socket) signal(data)
-    }, mode => {
+    }, (mode, frame) => {
       if (ws !== socket || !view.relay) return
+      if (mode) frameEvidence = { mode: 'relay', timestamp: frame.timestamp, paintedAt: performance.now() }
+      else invalidateFrame()
       update({
         visible: !!mode,
         routeMode: mode ? relayProvider + ' WSS · ' + mode : '中继重连中',
@@ -248,7 +256,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
 
   async function handleSignal(data) {
     if (data.type === 'control-context' && data.controlEpoch === controlEpoch) {
-      controlContext = { id: data.contextId, receivedAt: performance.now() }
+      controlContext = { id: data.contextId, phoneTimeMs: data.phoneTimeMs, receivedAt: performance.now() }
     }
     if (data.type === 'error') return shutdown(data.message)
     if (data.type === 'waiting') {
@@ -343,6 +351,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       if (pc !== peerConnection) return
       video.srcObject = event.streams[0] || new MediaStream([event.track])
       video.play().catch(() => { if (pc === peerConnection) finishOnRelay('播放失败') })
+      watchVideoFrames(pc)
     })
 
     peerConnection.addEventListener('icecandidate', (event) => {
@@ -389,6 +398,47 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     update({ visible: true, status: '正在协助', reconnecting: false })
   }
 
+  function watchVideoFrames(pc) {
+    if (!video.requestVideoFrameCallback) return finishOnRelay('浏览器缺少帧时间，切换中继')
+    videoFrameCallback = video.requestVideoFrameCallback((now, metadata) => {
+      videoFrameCallback = undefined
+      if (pc !== peerConnection || view.ended) return
+      if (!Number.isFinite(metadata.captureTime)) return finishOnRelay('浏览器缺少采集时间，切换中继')
+      firstFrame()
+      frameEvidence = { mode: 'direct', capturedAt: metadata.captureTime, paintedAt: performance.now() }
+      watchVideoFrames(pc)
+    })
+  }
+
+  function freshFrame() {
+    if (!frameEvidence || document.visibilityState === 'hidden') return false
+    const now = performance.now()
+    if (now - frameEvidence.paintedAt >= 2000) return false
+    if (frameEvidence.mode === 'direct') {
+      const age = now - frameEvidence.capturedAt
+      return age >= 0 && age < 2000
+    }
+    if (!controlContext || !Number.isFinite(controlContext.phoneTimeMs)) return false
+    const age = now - controlContext.receivedAt + controlContext.phoneTimeMs - frameEvidence.timestamp / 1000
+    return age < 2000
+  }
+
+  function invalidateFrame() {
+    frameEvidence = undefined
+    gestures.reset()
+  }
+
+  function checkFreshness() {
+    if (frameEvidence && !freshFrame()) {
+      invalidateFrame()
+      update({ controlStatus: '画面已过期，等待新画面' })
+    }
+  }
+
+  function visibilityChanged() {
+    invalidateFrame()
+  }
+
   async function updateStats() {
     const pc = peerConnection
     if (!pc) return
@@ -420,10 +470,13 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   function sendControl(command) {
     if (!view.controlEnabled || !view.visible || !controlEpoch || socket?.readyState !== WebSocket.OPEN) return
     if (pendingControl) return
+    if (!freshFrame()) return
     if (!controlContext || performance.now() - controlContext.receivedAt >= 1000) return
     const requestId = ++controlSequence
     pendingControl = requestId
-    const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch, contextId: controlContext.id})
+    const frameAgeMs = frameEvidence.mode === 'direct' ? performance.now() - frameEvidence.capturedAt : undefined
+    const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch, contextId: controlContext.id,
+      videoMode: frameEvidence.mode, frameAgeMs, frameTimeUs: frameEvidence.timestamp})
     let sentDirect = false
     if (!view.relay && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
       && performance.now() >= preferSocketUntil && controlChannel.bufferedAmount < 8192) {
@@ -520,6 +573,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   } catch {}
   video.addEventListener('playing', firstFrame)
   video.addEventListener('loadeddata', firstFrame)
+  for (const event of ['stalled', 'waiting', 'emptied', 'pause', 'error']) video.addEventListener(event, invalidateFrame)
+  document.addEventListener('visibilitychange', visibilityChanged)
   window.addEventListener('pagehide', leavePage)
   window.addEventListener('online', retryOnline)
   restoreOnReload()
@@ -531,6 +586,9 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     requestControlPermission,
     dispose() {
       clearInterval(contextTimer)
+      clearInterval(freshnessTimer)
+      document.removeEventListener('visibilitychange', visibilityChanged)
+      for (const event of ['stalled', 'waiting', 'emptied', 'pause', 'error']) video.removeEventListener(event, invalidateFrame)
       window.removeEventListener('pagehide', leavePage)
       window.removeEventListener('online', retryOnline)
       video.removeEventListener('playing', firstFrame)

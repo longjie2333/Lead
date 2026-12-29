@@ -71,7 +71,7 @@ class ScreenShareService : Service() {
         controlContexts[context] = System.nanoTime() / 1_000_000 + 1000
         if (controlContexts.size > 8) controlContexts.remove(controlContexts.keys.first())
         sendJson(JSONObject().put("type", "control-context").put("contextId", context)
-            .put("controlEpoch", Lead.controlEpoch))
+            .put("phoneTimeMs", System.nanoTime() / 1_000_000.0).put("controlEpoch", Lead.controlEpoch))
     }
 
     private var eglBase: EglBase? = null
@@ -349,7 +349,15 @@ class ScreenShareService : Service() {
         // The phone issues this lease before action creation. Its age conservatively
         // includes both network directions, main-thread posting and execution waiting.
         val expires = controlContexts[data.optString("contextId")] ?: return done(false)
-        val validAtSubmission = { System.nanoTime() / 1_000_000 < expires }
+        val issuedAt = expires - 1000
+        val frameAge = data.optDouble("frameAgeMs")
+        val frameTimeUs = data.optDouble("frameTimeUs")
+        val relayEvidence = data.optString("videoMode") == "relay"
+        val validAtSubmission = {
+            val now = System.nanoTime() / 1_000_000.0
+            val sourceAge = if (relayEvidence) now - frameTimeUs / 1000 else frameAge + now - issuedAt
+            acceptsControl && now < expires && sourceAge.isFinite() && sourceAge >= 0 && sourceAge < 2000
+        }
         if (!validAtSubmission()) return done(false)
         if (action == "pointer") return
         if (action == "multiSwipe") {
