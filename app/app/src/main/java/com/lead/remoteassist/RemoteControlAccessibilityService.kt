@@ -34,7 +34,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     private fun tapNormalized(x: Double, y: Double, durationMs: Long): Boolean {
         val (px, py) = toScreenPoint(x, y)
         val path = Path().apply { moveTo(px, py) }
-        return dispatch(path, durationMs.coerceIn(1L, 800L))
+        return dispatch(path, durationMs)
     }
 
     private fun swipeNormalized(
@@ -50,14 +50,14 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             moveTo(fromX, fromY)
             lineTo(toX, toY)
         }
-        return dispatch(path, durationMs.coerceIn(60L, 1500L))
+        return dispatch(path, durationMs)
     }
 
     private fun multiSwipeNormalized(strokes: List<PointerStroke>, durationMs: Long): Boolean {
-        if (strokes.isEmpty()) return false
+        if (strokes.isEmpty() || strokes.size > 5) return false
         val builder = GestureDescription.Builder()
-        val duration = durationMs.coerceIn(60L, 1500L)
-        for (stroke in strokes.take(5)) {
+        val duration = durationMs
+        for (stroke in strokes) {
             val (fromX, fromY) = toScreenPoint(stroke.startX, stroke.startY)
             val (toX, toY) = toScreenPoint(stroke.endX, stroke.endY)
             val path = Path().apply {
@@ -78,8 +78,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     private fun toScreenPoint(x: Double, y: Double): Pair<Float, Float> {
         val metrics = currentDisplayMetrics()
-        val px = (x.coerceIn(0.0, 1.0) * (metrics.widthPixels - 1)).roundToInt()
-        val py = (y.coerceIn(0.0, 1.0) * (metrics.heightPixels - 1)).roundToInt()
+        require(x.isFinite() && y.isFinite() && x in 0.0..1.0 && y in 0.0..1.0)
+        val px = (x * (metrics.widthPixels - 1)).roundToInt()
+        val py = (y * (metrics.heightPixels - 1)).roundToInt()
         return px.toFloat() to py.toFloat()
     }
 
@@ -179,7 +180,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     "recents" -> global(GLOBAL_ACTION_RECENTS)
                     "tap", "longPress" -> tapNormalized(
                         payload.getValue("x"), payload.getValue("y"),
-                        if (action == "longPress") durationMs.coerceAtLeast(550L) else durationMs,
+                        durationMs,
                     )
                     "swipe" -> swipeNormalized(
                         payload.getValue("startX"), payload.getValue("startY"),
