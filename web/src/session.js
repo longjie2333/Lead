@@ -38,6 +38,8 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   let controlSequence = 0
   let controlEpoch = ''
   let pendingControl = 0
+  let controlContext
+  const contextTimer = setInterval(requestControlContext, 250)
   let ackTimer
   let preferSocketUntil = 0
   let iceServers = []
@@ -112,6 +114,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function closeTransport() {
+    controlContext = undefined
     pendingControl = 0
     controlSequence = 0
     controlEpoch = ''
@@ -244,6 +247,9 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   async function handleSignal(data) {
+    if (data.type === 'control-context' && data.controlEpoch === controlEpoch) {
+      controlContext = { id: data.contextId, receivedAt: performance.now() }
+    }
     if (data.type === 'error') return shutdown(data.message)
     if (data.type === 'waiting') {
       resume = data.resume || ''
@@ -414,9 +420,10 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   function sendControl(command) {
     if (!view.controlEnabled || !view.visible || !controlEpoch || socket?.readyState !== WebSocket.OPEN) return
     if (pendingControl) return
+    if (!controlContext || performance.now() - controlContext.receivedAt >= 1000) return
     const requestId = ++controlSequence
     pendingControl = requestId
-    const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch})
+    const message = JSON.stringify({...command, type: 'control', requestId, controlEpoch, contextId: controlContext.id})
     let sentDirect = false
     if (!view.relay && peerConnection?.connectionState === 'connected' && controlChannel?.readyState === 'open'
       && performance.now() >= preferSocketUntil && controlChannel.bufferedAmount < 8192) {
@@ -448,6 +455,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
   }
 
   function resetControlSequence() {
+    controlContext = undefined
     pendingControl = 0
     controlSequence = 0
     clearTimeout(ackTimer)
@@ -499,6 +507,11 @@ export function startSession(token, { video, canvas, layer }, onChange) {
       clearTimeout(ackTimer)
       gestures.reset()
     }
+    if (enabled) requestControlContext()
+  }
+
+  function requestControlContext() {
+    if (view.controlEnabled && !view.ended) signal({ type: 'control-context-request' })
   }
 
   try {
@@ -517,6 +530,7 @@ export function startSession(token, { video, canvas, layer }, onChange) {
     setQualityMode,
     requestControlPermission,
     dispose() {
+      clearInterval(contextTimer)
       window.removeEventListener('pagehide', leavePage)
       window.removeEventListener('online', retryOnline)
       video.removeEventListener('playing', firstFrame)

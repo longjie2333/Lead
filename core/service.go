@@ -259,7 +259,7 @@ func (s *Service) signal(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		switch m.Type {
-		case "answer", "candidate", "quality-mode", "control-permission-request", "control", "keyframe", "jpeg", "relay-only":
+		case "answer", "candidate", "quality-mode", "control-permission-request", "control-context-request", "control", "keyframe", "jpeg", "relay-only":
 			s.cb.Event("signal", p.id, string(data))
 		case "direct":
 			s.stopRelay(p)

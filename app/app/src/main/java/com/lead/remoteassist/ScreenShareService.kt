@@ -63,6 +63,16 @@ class ScreenShareService : Service() {
     private val iceServers = mutableListOf<PeerConnection.IceServer>()
     private var qualityProfile = QualityProfile.BALANCED
     private val controlLedger = ControlLedger()
+    private val controlContexts = linkedMapOf<String, Long>()
+
+    private fun issueControlContext() {
+        if (!acceptsControl || !Lead.allowed || Lead.reconnecting) return
+        val context = java.util.UUID.randomUUID().toString()
+        controlContexts[context] = System.nanoTime() / 1_000_000 + 1000
+        if (controlContexts.size > 8) controlContexts.remove(controlContexts.keys.first())
+        sendJson(JSONObject().put("type", "control-context").put("contextId", context)
+            .put("controlEpoch", Lead.controlEpoch))
+    }
 
     private var eglBase: EglBase? = null
     private var peerConnectionFactory: PeerConnectionFactory? = null
@@ -289,6 +299,7 @@ class ScreenShareService : Service() {
             }
             "quality-mode" -> applyQualityProfile(QualityProfile.fromMode(data.optString("mode")))
             "control" -> handleRemoteControl(data,false)
+            "control-context-request" -> issueControlContext()
             "control-permission-request" -> if (Lead.allowed) Lead.control(true) else Lead.asking = true
             "keyframe" -> relaySink?.requestKey()
             "jpeg" -> { jpeg = true; relaySink?.useJpeg() }
@@ -335,6 +346,11 @@ class ScreenShareService : Service() {
             return
         }
         record = controlLedger.claim(requestId, payloadText) ?: return done(false)
+        // The phone issues this lease before action creation. Its age conservatively
+        // includes both network directions, main-thread posting and execution waiting.
+        val expires = controlContexts[data.optString("contextId")] ?: return done(false)
+        val validAtSubmission = { System.nanoTime() / 1_000_000 < expires }
+        if (!validAtSubmission()) return done(false)
         if (action == "pointer") return
         if (action == "multiSwipe") {
             val pointers = data.optJSONArray("pointers") ?: JSONArray()
@@ -349,7 +365,7 @@ class ScreenShareService : Service() {
                 )
             }
             if (strokes.any { !it.startX.isFinite() || !it.startY.isFinite() || !it.endX.isFinite() || !it.endY.isFinite() }) return
-            RemoteControlAccessibilityService.performMultiSwipe(strokes, data.optLong("durationMs", 180L), ::done)
+            RemoteControlAccessibilityService.performMultiSwipe(strokes, data.optLong("durationMs", 180L), validAtSubmission, ::done)
             return
         }
 
@@ -363,7 +379,7 @@ class ScreenShareService : Service() {
         }
         val durationMs = data.optLong("durationMs", 120L)
 
-        RemoteControlAccessibilityService.perform(action, payload, durationMs, ::done)
+        RemoteControlAccessibilityService.perform(action, payload, durationMs, validAtSubmission, ::done)
     }
 
     private fun sendControlAck(viewerId: String, requestId: Long, action: String, ok: Boolean, preferDataChannel: Boolean) {

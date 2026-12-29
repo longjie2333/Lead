@@ -101,6 +101,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     private class Command(
         val run: RemoteControlAccessibilityService.() -> Boolean,
         val callback: (Boolean) -> Unit,
+        val validAtSubmission: () -> Boolean,
         val session: String = Lead.id,
         val epoch: String = Lead.controlEpoch,
         val queuedAt: Long = android.os.SystemClock.uptimeMillis(),
@@ -123,7 +124,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         val valid = instance === this && Lead.allowed && !Lead.selfControlBlocked && !Lead.reconnecting &&
             Lead.share?.acceptsControl == true &&
             command.session == Lead.id && command.epoch == Lead.controlEpoch &&
-            android.os.SystemClock.uptimeMillis() - command.queuedAt < 600
+            android.os.SystemClock.uptimeMillis() - command.queuedAt < 600 && command.validAtSubmission()
         if (!valid || !runCatching { command.run(this) }.getOrDefault(false)) finish(command, false)
     }
 
@@ -163,7 +164,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             while (queue.isNotEmpty()) queue.removeFirst().callback(false)
         }
 
-        fun perform(action: String, payload: Map<String, Double>, durationMs: Long, callback: (Boolean) -> Unit) {
+        fun perform(action: String, payload: Map<String, Double>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (Boolean) -> Unit) {
             val service = instance ?: return callback(false)
             service.enqueue(Command({
                 when (action) {
@@ -180,12 +181,12 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     )
                     else -> false
                 }
-            }, callback))
+            }, callback, validAtSubmission))
         }
 
-        fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, callback: (Boolean) -> Unit) {
+        fun performMultiSwipe(strokes: List<PointerStroke>, durationMs: Long, validAtSubmission: () -> Boolean, callback: (Boolean) -> Unit) {
             val service = instance ?: return callback(false)
-            service.enqueue(Command({ multiSwipeNormalized(strokes, durationMs) }, callback))
+            service.enqueue(Command({ multiSwipeNormalized(strokes, durationMs) }, callback, validAtSubmission))
         }
     }
 
